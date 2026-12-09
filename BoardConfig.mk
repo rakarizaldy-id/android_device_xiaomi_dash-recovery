@@ -1,5 +1,6 @@
 DEVICE_PATH := device/xiaomi/dash
 
+# Architecture
 TARGET_ARCH := arm64
 TARGET_ARCH_VARIANT := armv8-a
 TARGET_CPU_ABI := arm64-v8a
@@ -7,6 +8,7 @@ TARGET_CPU_ABI2 :=
 TARGET_CPU_VARIANT := generic
 TARGET_SUPPORTS_64_BIT_APPS := true
 
+# Platform
 TARGET_OTA_ASSERT_DEVICE := dash
 TARGET_BOARD_PLATFORM := mt6991
 TARGET_BOOTLOADER_BOARD_NAME := mt6991
@@ -18,6 +20,7 @@ BOARD_USES_MTK_HARDWARE := true
 
 TARGET_COPY_OUT_VENDOR := vendor
 
+# Boot / Vendor Boot
 BOARD_BOOT_HEADER_VERSION := 4
 BOARD_VENDOR_BOOT_HEADER_VERSION := 4
 BOARD_MKBOOTIMG_ARGS += --header_version $(BOARD_BOOT_HEADER_VERSION)
@@ -27,6 +30,7 @@ BOARD_KERNEL_PAGESIZE := 4096
 BOARD_PAGE_SIZE := 4096
 BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE := 67108864
 
+FOX_VENDOR_BOOT_RECOVERY ?= 1
 ifeq ($(FOX_VENDOR_BOOT_RECOVERY),1)
 BOARD_USES_RECOVERY_AS_BOOT :=
 BOARD_EXCLUDE_KERNEL_FROM_RECOVERY_IMAGE :=
@@ -39,6 +43,7 @@ BOARD_INCLUDE_RECOVERY_RAMDISK_IN_VENDOR_BOOT := true
 endif
 endif
 
+# Filesystems & Partitions
 TARGET_USERIMAGES_USE_EXT4 := true
 TARGET_USERIMAGES_USE_F2FS := true
 TARGET_USERIMAGES_USE_EROFS := true
@@ -46,6 +51,7 @@ BOARD_USERDATAIMAGE_FILE_SYSTEM_TYPE := f2fs
 BOARD_USES_METADATA_PARTITION := true
 TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/recovery/root/system/etc/recovery.fstab
 
+# Display & UI
 TW_THEME := portrait_hdpi
 OF_SCREEN_H := 2339
 TARGET_RECOVERY_PIXEL_FORMAT := RGBX_8888
@@ -61,6 +67,7 @@ OF_FLASHLIGHT_ENABLE := 1
 OF_FL_PATH1 := /sys/class/leds/white:flash-1
 OF_FL_PATH2 := /sys/class/leds/white:flash-2
 
+# Recovery & OrangeFox Features
 TW_INCLUDE_FASTBOOTD := true
 OF_USE_AIDL_BOOT_CONTROL := 1
 TW_INCLUDE_LPTOOLS := true
@@ -81,6 +88,7 @@ TW_MTP_DEVICE := /dev/mtp_usb
 TARGET_USES_LOGD := true
 TWRP_INCLUDE_LOGCAT := true
 
+# Encryption (FBE v2)
 TW_INCLUDE_CRYPTO := true
 TW_INCLUDE_OMAPI := true
 TW_INCLUDE_FBE := true
@@ -89,6 +97,7 @@ TW_USE_FSCRYPT_POLICY := 2
 VENDOR_SECURITY_PATCH := 2099-12-31
 TW_SKIP_KEYMASTER_VERSION_DETECT := true
 
+# Kernel Modules
 TW_LOAD_VENDOR_MODULES := fs3002_haptic.ko\ xiaomi_spi_tee.ko\ xiaomi_touch_dash.ko\ nt38771_touch_dash.ko
 TW_LOAD_VENDOR_MODULES_DEFERRED := mtk_ioctl_touch_boost.ko\ touch_boost.ko\ mtk-composite.ko\ flashlight.ko\ leds-mt6379.ko\ leds-mt6379pmic.ko
 TW_LOAD_VENDOR_MODULES_SELECTIVE_COPY := true
@@ -97,16 +106,17 @@ TW_LOAD_VENDOR_MODULES_KEEP_ODM := true
 
 TW_SKIP_ADDITIONAL_FSTAB := true
 
+# SELinux
 BOARD_SEPOLICY_DIRS += $(DEVICE_PATH)/sepolicy/vendor
 
+# Maintainer
 OF_MAINTAINER := Raka Rizaldy
 
-
+# Prebuilts & Relink
 BUILD_BROKEN_ELF_PREBUILT_PRODUCT_COPY_FILES := true
 
 TW_RECOVERY_ADDITIONAL_RELINK_LIBRARY_FILES += \
     $(TARGET_OUT_SHARED_LIBRARIES)/libkeymaster_messages.so \
     $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.security.rkp-V3-ndk.so \
     $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.security.secureclock-V1-ndk.so \
-    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.security.sharedsecret-V1-ndk.so \
-    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.weaver-V1-ndk_platform.so
+    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.security.sharedsecret-V1-ndk.so

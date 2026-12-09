@@ -1,11 +1,13 @@
-LOCAL_PATH := device/xiaomi/dash
+DEVICE_PATH := device/xiaomi/dash
 
+# Dynamic Partitions & Virtual A/B
 PRODUCT_USE_DYNAMIC_PARTITIONS := true
 PRODUCT_USE_DYNAMIC_PARTITION_SIZE := true
 ENABLE_VIRTUAL_AB := true
 $(call inherit-product, $(SRC_TARGET_DIR)/product/virtual_ab_ota/compression.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
 
+# Boot / Recovery Images & A/B OTA
 PRODUCT_BUILD_RECOVERY_IMAGE := true
 PRODUCT_BUILD_VENDOR_BOOT_IMAGE := true
 AB_OTA_UPDATER := true
@@ -15,15 +17,18 @@ AB_OTA_PARTITIONS += \
     system system_dlkm system_ext vbmeta vbmeta_system vbmeta_vendor \
     vendor vendor_boot vendor_dlkm
 
-$(call inherit-product, device/xiaomi/dash/crypto_payload.mk)
-$(call inherit-product, device/xiaomi/dash/vintf_payload.mk)
-$(call inherit-product, device/xiaomi/dash/haptics_payload.mk)
+# Device Payloads
+$(call inherit-product, $(DEVICE_PATH)/crypto_payload.mk)
+$(call inherit-product, $(DEVICE_PATH)/vintf_payload.mk)
+$(call inherit-product, $(DEVICE_PATH)/haptics_payload.mk)
 
+# Runtime Prebuilts
 PRODUCT_COPY_FILES += \
-    $(LOCAL_PATH)/prebuilt/runtime/system/bin/hw/android.hardware.boot-service.mtk_recovery:recovery/root/system/bin/hw/android.hardware.boot-service.mtk_recovery \
-    $(LOCAL_PATH)/prebuilt/runtime/system/lib64/libmtk_bsg.so:recovery/root/system/lib64/libmtk_bsg.so \
-    $(LOCAL_PATH)/prebuilt/runtime/system/lib64/libdash_libcxx_compat.so:recovery/root/system/lib64/libdash_libcxx_compat.so
+    $(DEVICE_PATH)/prebuilt/runtime/system/bin/hw/android.hardware.boot-service.mtk_recovery:recovery/root/system/bin/hw/android.hardware.boot-service.mtk_recovery \
+    $(DEVICE_PATH)/prebuilt/runtime/system/lib64/libmtk_bsg.so:recovery/root/system/lib64/libmtk_bsg.so \
+    $(DEVICE_PATH)/prebuilt/runtime/system/lib64/libdash_libcxx_compat.so:recovery/root/system/lib64/libdash_libcxx_compat.so
 
+# Recovery Properties
 PRODUCT_PROPERTY_OVERRIDES += \
     persist.sys.fuse.passthrough.enable=true \
     ro.twrp.vendor_boot=true \
@@ -32,6 +37,7 @@ PRODUCT_PROPERTY_OVERRIDES += \
     ro.recovery.usb.fastboot.pid=4EE0 \
     ro.fsck_no_kernel_check=true
 
+# Platform Version & Security Patch Overrides
 PLATFORM_VERSION := 99.87.36
 PLATFORM_VERSION_LAST_STABLE := $(PLATFORM_VERSION)
 PLATFORM_SECURITY_PATCH := 2099-12-31
@@ -39,6 +45,7 @@ VENDOR_SECURITY_PATCH := $(PLATFORM_SECURITY_PATCH)
 BOOT_SECURITY_PATCH := $(PLATFORM_SECURITY_PATCH)
 INIT_BOOT_SECURITY_PATCH := $(PLATFORM_SECURITY_PATCH)
 
+# Recovery Packages
 PRODUCT_PACKAGES += \
     dash_touch_report \
     android.hardware.health-service.example_recovery \
