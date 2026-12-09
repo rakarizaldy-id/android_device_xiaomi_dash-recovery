@@ -24,6 +24,7 @@ service vendor.gatekeeper_mitee /vendor/bin/hw/android.hardware.gatekeeper-servi
     setenv LD_PRELOAD /system/lib64/libdash_libcxx_compat.so
     seclabel u:r:recovery:s0
     disabled
+
 service vendor.weaver_nxp /vendor/bin/hw/android.hardware.weaver-service.nxp
     class hal
     user 2902
@@ -44,7 +45,7 @@ service vendor.secure_element_hal_service /vendor/bin/hw/vendor.xiaomi.hardware.
     disabled
 
 on fs
-    mkdir /mnt/vendor/persist 0755 root system
+    mkdir /mnt/vendor/persist 0771 root system
     mount ext4 /dev/block/by-name/persist /mnt/vendor/persist rw noatime nosuid nodev
     restorecon_recursive /mnt/vendor/persist
     mkdir /mnt/vendor/persist/data 0755 system system

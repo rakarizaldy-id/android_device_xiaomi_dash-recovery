@@ -1,4 +1,3 @@
-
 service logd-reinit /system/bin/logd --reinit
     oneshot
     disabled

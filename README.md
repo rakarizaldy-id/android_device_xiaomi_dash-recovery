@@ -1,6 +1,5 @@
 <div align="center">
 
-
 # OrangeFox Recovery · POCO X8 Pro Max (dash)
 
 <br>
@@ -15,11 +14,9 @@
 [![VendorBoot](https://img.shields.io/badge/vendor__boot-v4-7c3aed?style=flat-square)](#)
 [![Status](https://img.shields.io/badge/Status-Stable-16a34a?style=flat-square)](#)
 
-
 </div>
 
-
-## Device information
+## Device Information
 
 | Specification | Value |
 | --- | --- |
@@ -34,12 +31,10 @@
 | Data filesystem | F2FS |
 | Stock OS | Xiaomi HyperOS |
 
-## Status — Stable
-
 ## Feature Status
 
 | Feature | Status | | Feature | Status |
-|:---|:---:|:---:|:---|:---:|
+| :--- | :---: | :---: | :--- | :---: |
 | Recovery boot | ✅ | | Reboot modes | ✅ |
 | Display & touchscreen | ✅ | | FastbootD | ✅ |
 | FBE metadata decryption | ✅ | | USB OTG | ✅ |
@@ -48,18 +43,34 @@
 | Backup / Restore | ✅ | | Screenshots | ✅ |
 | ZIP & image flashing | ✅ | | RGB Indicator | ✅ |
 
+## Building
+
+Clone this repository to `device/xiaomi/dash` inside an OrangeFox `fox_14.1` source tree, apply the Dash port layer, and build `vendorbootimage`:
+
+```bash
+# 1. Apply the Dash 14.1 port layer patches
+./device/xiaomi/dash/tools/apply-dash-14.1-port-layer.sh
+
+# 2. Optional: preserve stock vendor_boot carrier ramdisks
+export FOX_REFERENCE_VENDOR_BOOT_IMAGE=/path/to/stock_vendor_boot.img
+
+# 3. Configure environment and build
+source build/envsetup.sh
+lunch twrp_dash-ap2a-eng
+mka vendorbootimage
+```
 
 ## Installation
 
 Boot to fastboot and check the current slot:
 
-```text
+```bash
 fastboot getvar current-slot
 ```
 
 Flash the image to the active `vendor_boot` slot:
 
-```text
+```bash
 # Slot A
 fastboot flash vendor_boot_a OrangeFox-R12.0-Unofficial-dash.img
 
@@ -69,7 +80,7 @@ fastboot flash vendor_boot_b OrangeFox-R12.0-Unofficial-dash.img
 
 Then reboot to recovery:
 
-```text
+```bash
 fastboot reboot recovery
 ```
 
