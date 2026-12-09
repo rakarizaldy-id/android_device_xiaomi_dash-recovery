@@ -24,5 +24,5 @@ if ! pidof dash_touch_report >/dev/null 2>&1; then
     fi
 fi
 
-/system/bin/fastbootd-touch.sh >>"$log" 2>&1
+sh /system/bin/fastbootd-touch.sh >>"$log" 2>&1
 exit 0
