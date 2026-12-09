@@ -16,9 +16,20 @@ mapper="/dev/block/mapper/${part}"
 mapped_by_us=0
 mounted_by_us=0
 
+cleanup() {
+    if [ "$mounted_by_us" -eq 1 ]; then
+        umount /odm >>"$log" 2>&1 || true
+    fi
+    if [ "$mapped_by_us" -eq 1 ]; then
+        /system/bin/lptools unmap "$part" >>"$log" 2>&1 || true
+    fi
+}
+trap cleanup EXIT
+
 if [ ! -e "$mapper" ]; then
-    /system/bin/lptools map "$part" >>"$log" 2>&1
-    [ "$?" -eq 0 ] && mapped_by_us=1
+    if /system/bin/lptools map "$part" >>"$log" 2>&1; then
+        mapped_by_us=1
+    fi
 fi
 
 for i in 1 2 3 4 5; do
@@ -29,13 +40,12 @@ done
 
 mkdir -p /odm
 if ! grep -qs " /odm " /proc/mounts; then
-    mount -t erofs -o ro "$mapper" /odm >>"$log" 2>&1
-    [ "$?" -eq 0 ] && mounted_by_us=1
+    if mount -t erofs -o ro "$mapper" /odm >>"$log" 2>&1 || \
+       mount -t ext4 -o ro "$mapper" /odm >>"$log" 2>&1; then
+        mounted_by_us=1
+    fi
 fi
-grep -qs " /odm " /proc/mounts || {
-    [ "$mapped_by_us" -eq 1 ] && /system/bin/lptools unmap "$part" >>"$log" 2>&1
-    exit 0
-}
+grep -qs " /odm " /proc/mounts || exit 0
 
 rm -rf "$stage"
 mkdir -p "$stage/lib64" "$stage/firmware"
@@ -51,12 +61,5 @@ for f in \
 do
     [ -f "$f" ] && cp -p "$f" "$stage/firmware/" >>"$log" 2>&1
 done
-
-if [ "$mounted_by_us" -eq 1 ]; then
-    umount /odm >>"$log" 2>&1
-fi
-if [ "$mapped_by_us" -eq 1 ]; then
-    /system/bin/lptools unmap "$part" >>"$log" 2>&1
-fi
 
 exit 0
