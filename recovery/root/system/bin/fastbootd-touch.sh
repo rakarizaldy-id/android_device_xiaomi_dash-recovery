@@ -20,7 +20,7 @@ chmod 0666 /dev/xiaomi-touch
 
 if ! pidof dash_touch_report >/dev/null 2>&1; then
     export LD_LIBRARY_PATH=/odm/lib64:/vendor/lib64:/vendor/lib64/hw:/system/lib64:/sbin
-    /system/bin/dash_touch_report >"$log" 2>&1 &
+    /system/bin/dash_touch_report </dev/null >"$log" 2>&1 &
 fi
 
 exit 0
