@@ -1,0 +1,711 @@
+name: Build OrangeFox Recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: OrangeFox build type label
+        type: choice
+        default: Unofficial
+        options:
+          - Unofficial
+          - Alpha
+          - Beta
+          - Stable
+      reference_vendor_boot_url:
+        description: Reference 64 MiB vendor_boot.img URL for .img carrier packaging (default uses proven v2.2 HyperOS carrier)
+        type: string
+        default: https://github.com/rakarizaldy-id/android_device_xiaomi_dash-recovery/releases/download/R12.0-dash-v2.2/OrangeFox-R12.0-Unofficial-dash.img
+      package_from_run_id:
+        description: Optional previous workflow run ID to reuse compiled recovery ramdisk (leave empty for full compile)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ofox-dash-recovery-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: OrangeFox 14.1 (dash IMG + signed ZIP)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+
+    env:
+      TOP: ${{ github.workspace }}/fox_14.1
+      SYNC_ROOT: ${{ github.workspace }}/.orangefox-sync
+      ARTIFACT_DIR: ${{ github.workspace }}/.ci-artifacts/dash-recovery
+      STAGE_DIR: ${{ github.workspace }}/.ci-stage
+      BUILD_USERNAME: orangefox
+      BUILD_HOSTNAME: github-actions
+      FOX_BUILD_TYPE: ${{ inputs.build_type || 'Unofficial' }}
+      REF_VENDOR_BOOT_URL: ${{ inputs.reference_vendor_boot_url || 'https://github.com/rakarizaldy-id/android_device_xiaomi_dash-recovery/releases/download/R12.0-dash-v2.2/OrangeFox-R12.0-Unofficial-dash.img' }}
+      REUSE_RUN_ID: ${{ inputs.package_from_run_id }}
+
+    steps:
+      - name: Reclaim runner disk
+        if: ${{ env.REUSE_RUN_ID == '' }}
+        uses: rokibhasansagar/slimhub_actions@c2a6e4317d3de2b623ac7395b05e9d2149e8289b
+
+      - name: Prepare build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update -yq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq \
+            git python3 tar aria2 zstd zip unzip curl file qemu-user-static
+          if [[ -z "$REUSE_RUN_ID" ]]; then
+            curl -fL -o /tmp/android_build_env.sh \
+              https://gitlab.com/OrangeFox/misc/scripts/-/raw/master/setup/android_build_env.sh
+            sudo bash /tmp/android_build_env.sh
+
+            export PATH="$HOME/bin:/usr/local/bin:$PATH"
+            if ! command -v repo >/dev/null 2>&1; then
+              sudo curl -fL -o /usr/local/bin/repo \
+                https://storage.googleapis.com/git-repo-downloads/repo
+              sudo chmod 0755 /usr/local/bin/repo
+            fi
+            command -v repo
+          fi
+
+      - name: Install OpenJDK 11
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: zulu
+          java-version: "11"
+
+      - name: Show pre-sync resources
+        if: ${{ env.REUSE_RUN_ID == '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          nproc
+          free -h
+          df -h /
+
+      - name: Sync pinned OrangeFox 14.1 source
+        if: ${{ env.REUSE_RUN_ID == '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/bin:/usr/local/bin:$PATH"
+          git config --global user.name "OrangeFox CI"
+          git config --global user.email "orangefox-ci@users.noreply.github.com"
+          git config --global color.ui false
+
+          rm -rf "$SYNC_ROOT" "$TOP"
+          git clone https://gitlab.com/OrangeFox/sync.git "$SYNC_ROOT"
+          git -C "$SYNC_ROOT" checkout --detach 53a303ecfb622c516082d3e61dbaa7d9f02f0120
+
+          unset USE_SSH
+          (
+            cd "$SYNC_ROOT"
+            ./orangefox_sync.sh --branch 14.1 --path "$TOP"
+          )
+
+          # Pin bootable/recovery and vendor/recovery to verified Dash 14.1 commits
+          for pair in \
+            "bootable/recovery:7280e7204e2acdd8133c5485a15cfa05a4feb34d" \
+            "vendor/recovery:cea00cabf2e8ce50fc9f0b5cda99b5801855847a"
+          do
+            proj="${pair%%:*}"
+            rev="${pair##*:}"
+            if ! git -C "$TOP/$proj" cat-file -e "${rev}^{commit}" 2>/dev/null; then
+              git -C "$TOP/$proj" fetch --no-tags origin "$rev" || git -C "$TOP/$proj" fetch --unshallow origin
+            fi
+            git -C "$TOP/$proj" checkout --detach -f "$rev"
+            git -C "$TOP/$proj" clean -fd
+          done
+
+      - name: Fetch pinned OrangeFox vendor tools and avbtool (reuse mode)
+        if: ${{ env.REUSE_RUN_ID != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$TOP/vendor" "$TOP/external" "$STAGE_DIR/reused"
+          git clone https://gitlab.com/OrangeFox/vendor/recovery.git "$TOP/vendor/recovery"
+          git -C "$TOP/vendor/recovery" checkout --detach -f cea00cabf2e8ce50fc9f0b5cda99b5801855847a
+          git clone --depth=1 --branch android-14.0.0_r67 https://android.googlesource.com/platform/external/avb "$TOP/external/avb"
+
+          gh run download "$REUSE_RUN_ID" \
+            --repo "${{ github.repository }}" \
+            --dir "$STAGE_DIR/reused"
+          found_cpio="$(find "$STAGE_DIR/reused" -type f -name 'vendor_ramdisk_recovery.cpio' | head -n 1)"
+          [[ -f "$found_cpio" ]] || {
+            echo "Could not find vendor_ramdisk_recovery.cpio in run $REUSE_RUN_ID artifacts." >&2
+            exit 6
+          }
+          cp -f "$found_cpio" "$STAGE_DIR/recovery.cpio.gz"
+          ls -lh "$STAGE_DIR/recovery.cpio.gz"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Checkout Dash device tree
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: fox_14.1/device/xiaomi/dash
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Validate scripts and apply Dash port layer
+        if: ${{ env.REUSE_RUN_ID == '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEVICE_PATH="$TOP/device/xiaomi/dash"
+          bash -n "$DEVICE_PATH/vendorsetup.sh"
+          bash -n "$DEVICE_PATH/tools/apply-dash-14.1-port-layer.sh"
+          bash -n "$DEVICE_PATH/recovery/root/system/bin/runatboot.sh"
+          bash -n "$DEVICE_PATH/recovery/root/system/bin/prefastboot.sh"
+          bash -n "$DEVICE_PATH/recovery/root/system/bin/postfastboot.sh"
+          bash -n "$DEVICE_PATH/recovery/root/system/bin/fastbootd-touch.sh"
+          python3 -m py_compile "$DEVICE_PATH/tools/patch-dash-fox-addons.py"
+          python3 -m py_compile "$DEVICE_PATH/tools/patch-dash-update-binary.py"
+          bash "$DEVICE_PATH/tools/apply-dash-14.1-port-layer.sh" --recovery-only "$TOP"
+
+      - name: Create 30 GB swap
+        if: ${{ env.REUSE_RUN_ID == '' }}
+        uses: pierotofy/set-swap-space@fc79b3f67fa8a838184ce84a674ca12238d2c761
+        with:
+          swap-size-gb: 30
+
+      - name: Show pre-build resources
+        if: ${{ env.REUSE_RUN_ID == '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          nproc
+          free -h
+          df -h /
+
+      - name: Build and verify header-v4 recovery ramdisk fragment
+        if: ${{ env.REUSE_RUN_ID == '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset OUT OUT_DIR OUT_DIR_COMMON_BASE CUSTOM_NINJA_BIN
+          unset FOX_REFERENCE_VENDOR_BOOT_IMAGE DASH_CARRIER_VENDOR_BOOT
+          unset USE_RBE RBE_DIR NINJA_REMOTE_NUM_JOBS JOBS MAKEFLAGS
+
+          mkdir -p "$TOP/.dash-host-tmp/general" "$STAGE_DIR"
+          export TMPDIR="$TOP/.dash-host-tmp/general"
+          export TMP="$TMPDIR"
+          export TEMP="$TMPDIR"
+          export OUT_DIR=out
+
+          export FOX_BUILD_DEVICE=dash
+          export FOX_AB_DEVICE=1
+          export FOX_VIRTUAL_AB_DEVICE=1
+          export FOX_VENDOR_BOOT_RECOVERY=1
+          export FOX_USE_NANO_EDITOR=0
+          export FOX_EXCLUDE_NANO_EDITOR=1
+          export FOX_ENABLE_APP_MANAGER=1
+          export FOX_ADD_API_V36_PREBUILTS=2
+          export FOX_DISABLE_UPDATEZIP=1
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export LC_ALL=C
+
+          cd "$TOP"
+          set +e
+          set +u
+          source build/envsetup.sh
+          set -e
+
+          lunch twrp_dash-ap2a-eng
+
+          PRODUCT_OUT="$TOP/out/target/product/dash"
+          RECOVERY_ROOT="$PRODUCT_OUT/recovery/root"
+          VENDOR_RECOVERY_FRAGMENT="$PRODUCT_OUT/obj/PACKAGING/vendor_ramdisk_fragments_intermediates/recovery.cpio.gz"
+          FS_CONFIG_TOOL="$TOP/out/host/linux-x86/bin/fs_config"
+          FS_CONFIG_FILES="$PRODUCT_OUT/system/etc/fs_config_files"
+
+          # Generate /sbin fs_config metadata before packing the narrow recovery fragment
+          m fs_config_files_system fs_config
+          [[ -f "$FS_CONFIG_FILES" && -x "$FS_CONFIG_TOOL" ]] || {
+            echo "Recovery fs_config prerequisites were not produced." >&2
+            exit 7
+          }
+          fs_config_probe="$(printf '%s\n' 'sbin/.dash_fs_config_probe' | "$FS_CONFIG_TOOL" -D "$PRODUCT_OUT")"
+          [[ "$fs_config_probe" == "sbin/.dash_fs_config_probe 0 2000 750" ]] || {
+            echo "sbin fs_config override is not active: $fs_config_probe" >&2
+            exit 7
+          }
+          echo "[dash14] verified sbin fs_config metadata: 0750 root:shell"
+
+          m out/target/product/dash/obj/PACKAGING/vendor_ramdisk_fragments_intermediates/recovery.cpio.gz
+
+          set -u
+
+          [[ -f "$VENDOR_RECOVERY_FRAGMENT" ]] || {
+            echo "Native vendor_boot recovery ramdisk fragment was not produced." >&2
+            exit 8
+          }
+          fragment_magic="$(od -An -N3 -tx1 "$VENDOR_RECOVERY_FRAGMENT" | tr -d ' \n')"
+          [[ "$fragment_magic" == "1f8b08" ]] || {
+            echo "Native recovery ramdisk fragment is not gzip: $fragment_magic" >&2
+            exit 8
+          }
+
+          # Verify Android 16+ anti-rollback identity and VINTF SDK entries
+          PROP_DEFAULT="$RECOVERY_ROOT/prop.default"
+          [[ -f "$PROP_DEFAULT" ]] || { echo "prop.default missing from recovery root." >&2; exit 8; }
+          grep -Fq 'ro.build.version.security_patch=2099-12-31' "$PROP_DEFAULT" || {
+            echo "Expected 2099-12-31 security patch override missing from prop.default." >&2
+            exit 8
+          }
+          grep -Eq '^ro\.build\.version\.release(=|_or_codename=)99\.87\.36$' "$PROP_DEFAULT" || {
+            echo "Expected 99.87.36 platform release override missing from prop.default." >&2
+            exit 8
+          }
+          grep -Fq '<version>37</version>' "$RECOVERY_ROOT/system/etc/vintf/manifest.xml" || {
+            echo "Expected VINTF system-sdk 37 missing from recovery manifest.xml." >&2
+            exit 8
+          }
+
+          # Verify native recovery runtime variants (no standard-system overwrite)
+          [[ ! -e "$RECOVERY_ROOT/system/etc/init/servicemanager.rc" ]] || {
+            echo "Legacy non-recovery servicemanager.rc present in recovery root." >&2
+            exit 8
+          }
+          [[ -f "$RECOVERY_ROOT/system/etc/init/servicemanager.recovery.rc" ]] || {
+            echo "Native servicemanager.recovery.rc missing from recovery root." >&2
+            exit 8
+          }
+          grep -aFq 'VintfObjectRecovery' "$RECOVERY_ROOT/system/bin/servicemanager" || {
+            echo "servicemanager in recovery root lacks VintfObjectRecovery (non-recovery variant)." >&2
+            exit 8
+          }
+          grep -aFq 'VintfObjectRecovery' "$RECOVERY_ROOT/system/lib64/libvintf.so" || {
+            echo "libvintf.so in recovery root lacks VintfObjectRecovery (non-recovery variant)." >&2
+            exit 8
+          }
+
+          # Verify critical prebuilts and compiled recovery libraries
+          [[ "$(sha256sum "$RECOVERY_ROOT/system/bin/dash_touch_report" | awk '{print $1}')" == "6788b5dd6350883b06c3922db64acfee8adef3fe8c168bbe630f7a663c0f272c" ]] || {
+            echo "dash_touch_report SHA mismatch." >&2
+            exit 8
+          }
+          [[ "$(sha256sum "$RECOVERY_ROOT/system/bin/keystore2" | awk '{print $1}')" == "7ce033d61dec26da96c45ae3a33e7a367e24c11d4e86a77b1a2d1d6010482f8f" ]] || {
+            echo "API36 keystore2 SHA mismatch." >&2
+            exit 8
+          }
+          [[ "$(sha256sum "$RECOVERY_ROOT/system/lib64/libc++_v36.so" | awk '{print $1}')" == "b12efcb4f818cdae7b1e301b9a2fbbf3d2252ee05e6be549b891a3e3228cc225" ]] || {
+            echo "API36 libc++_v36.so SHA mismatch." >&2
+            exit 8
+          }
+          grep -aFq 'android.hardware.security.keymint-V4-rust' "$RECOVERY_ROOT/system/bin/keystore2" || {
+            echo "API36 keystore2 lacks KeyMint V4 client." >&2
+            exit 8
+          }
+          grep -aFq 'android.system.keystore2-V5-rust' "$RECOVERY_ROOT/system/bin/keystore2" || {
+            echo "API36 keystore2 lacks Keystore2 V5 client." >&2
+            exit 8
+          }
+          cmp -s "$PRODUCT_OUT/system/lib64/libminuitwrp.so" "$RECOVERY_ROOT/system/lib64/libminuitwrp.so" || {
+            echo "Stale recovery-root libminuitwrp.so detected." >&2
+            exit 8
+          }
+          grep -aFq '/sys/bus/i2c/drivers/fs_haptic/1-0076/duration' "$RECOVERY_ROOT/system/lib64/libminuitwrp.so" || {
+            echo "FS3002 haptic path missing from final libminuitwrp.so." >&2
+            exit 8
+          }
+          [[ ! -f "$PRODUCT_OUT/vendor_boot.img" ]] || {
+            echo "Unexpected vendor_boot.img created during recovery-only build." >&2
+            exit 8
+          }
+
+          # Verify packed CPIO has 0750 permissions on all regular /sbin/* binaries
+          python3 - "$VENDOR_RECOVERY_FRAGMENT" <<'PY'
+          import gzip, stat, sys
+          bad = []
+          count = 0
+          with gzip.open(sys.argv[1], "rb") as f:
+              while True:
+                  hdr = f.read(110)
+                  if not hdr:
+                      break
+                  if len(hdr) != 110 or hdr[:6] not in (b"070701", b"070702"):
+                      raise SystemExit("Invalid newc CPIO header in recovery fragment")
+                  fields = [int(hdr[6 + i * 8:14 + i * 8], 16) for i in range(13)]
+                  mode, filesize, namesize = fields[1], fields[6], fields[11]
+                  name = f.read(namesize)[:-1].decode("utf-8", "surrogateescape")
+                  f.seek((-(110 + namesize)) % 4, 1)
+                  if name == "TRAILER!!!":
+                      break
+                  if name.startswith("sbin/") and stat.S_ISREG(mode):
+                      count += 1
+                      if (mode & 0o7777) != 0o750:
+                          bad.append(f"{name}:{mode & 0o7777:04o}")
+                  f.seek(filesize, 1)
+                  f.seek((-filesize) % 4, 1)
+          if count == 0 or bad:
+              raise SystemExit(f"CPIO /sbin audit failed (count={count}, bad={bad})")
+          print(f"[dash14] verified {count} regular /sbin/* entries have mode 0750 in packed CPIO")
+          PY
+
+          cp -f "$VENDOR_RECOVERY_FRAGMENT" "$STAGE_DIR/recovery.cpio.gz"
+
+      - name: Package and verify OrangeFox IMG and official signed ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEVICE_PATH="$TOP/device/xiaomi/dash"
+          VENDOR_RECOVERY="$TOP/vendor/recovery"
+          MAGISKBOOT="$VENDOR_RECOVERY/tools/magiskboot"
+          AVBTOOL="$TOP/external/avb/avbtool.py"
+          RAW_CPIO="$STAGE_DIR/recovery.raw.cpio"
+          ZSTD_CPIO="$STAGE_DIR/vendor_ramdisk_recovery.cpio"
+          REF_IMG="$STAGE_DIR/reference_vendor_boot.img"
+
+          OUT_BASE="OrangeFox-R12.0-${FOX_BUILD_TYPE}-dash"
+          OUT_IMG="$ARTIFACT_DIR/${OUT_BASE}.img"
+          OUT_ZIP="$ARTIFACT_DIR/${OUT_BASE}.zip"
+
+          mkdir -p "$ARTIFACT_DIR" "$STAGE_DIR"
+          chmod 0755 "$MAGISKBOOT"
+          python3 -m py_compile "$DEVICE_PATH/tools/patch-dash-update-binary.py"
+
+          unpack_vendor_boot() {
+            local tool="$1"
+            local img="$2"
+            local runner="${3:-}"
+            if [[ -n "$runner" ]]; then
+              "$runner" "$tool" unpack -n "$img" || true
+              if [[ ! -f vendor_ramdisk/recovery.cpio && ! -f vendor_ramdisk_recovery.cpio ]]; then
+                "$runner" "$tool" unpack -n --vendor "$img"
+              fi
+            else
+              "$tool" unpack -n "$img" || true
+              if [[ ! -f vendor_ramdisk/recovery.cpio && ! -f vendor_ramdisk_recovery.cpio ]]; then
+                "$tool" unpack -n --vendor "$img"
+              fi
+            fi
+          }
+
+          find_rec_rel() {
+            if [[ -f vendor_ramdisk/recovery.cpio ]]; then
+              echo "vendor_ramdisk/recovery.cpio"
+            elif [[ -f vendor_ramdisk_recovery.cpio ]]; then
+              echo "vendor_ramdisk_recovery.cpio"
+            else
+              return 1
+            fi
+          }
+
+          # 1. Decode canonical raw CPIO and encode with ZSTD -19 so recovery fits every 64 MiB vendor_boot carrier
+          gzip -dc "$STAGE_DIR/recovery.cpio.gz" > "$RAW_CPIO"
+          RAW_SHA="$(sha256sum "$RAW_CPIO" | awk '{print $1}')"
+          zstd -19 -q -f "$RAW_CPIO" -o "$ZSTD_CPIO"
+          zstd -dc "$ZSTD_CPIO" > "$STAGE_DIR/roundtrip.raw.cpio"
+          RT_SHA="$(sha256sum "$STAGE_DIR/roundtrip.raw.cpio" | awk '{print $1}')"
+          [[ "$RT_SHA" == "$RAW_SHA" ]] || {
+            echo "ZSTD recovery round-trip SHA mismatch: expected=$RAW_SHA actual=$RT_SHA" >&2
+            exit 9
+          }
+          rm -f "$STAGE_DIR/roundtrip.raw.cpio"
+          echo "[dash14] canonical raw CPIO: $(stat -c '%s' "$RAW_CPIO") bytes ($RAW_SHA)"
+          echo "[dash14] ZSTD-19 recovery fragment: $(stat -c '%s' "$ZSTD_CPIO") bytes"
+
+          # 2. Download reference 64 MiB carrier vendor_boot.img (HyperOS/HyperOS-Port IMG target)
+          curl -fL -o "$REF_IMG" "$REF_VENDOR_BOOT_URL"
+          REF_SIZE="$(stat -c '%s' "$REF_IMG")"
+          [[ "$REF_SIZE" == "67108864" ]] || {
+            echo "Reference vendor_boot.img must be 67108864 bytes (64 MiB), got $REF_SIZE" >&2
+            exit 9
+          }
+
+          # 3. Unpack reference vendor_boot without decompression, replace ONLY recovery fragment, repack with -n
+          IMG_WORK="$STAGE_DIR/img-work"
+          rm -rf "$IMG_WORK"
+          mkdir -p "$IMG_WORK"
+          cd "$IMG_WORK"
+          cp "$REF_IMG" vendor_boot.img
+          unpack_vendor_boot "$MAGISKBOOT" vendor_boot.img
+          REC_REL="$(find_rec_rel)" || {
+            echo "Reference vendor_boot.img does not contain a v4 recovery ramdisk fragment." >&2
+            exit 9
+          }
+          echo "[dash14] host magiskboot extracted recovery fragment at: $REC_REL"
+
+          # Audit fstab entries inside reference carrier PLATFORM ramdisk (AVB & verity visibility)
+          PLAT_REL="$(find . -type f -path './vendor_ramdisk/*' ! -path "./$REC_REL" | head -n 1 || true)"
+          if [[ -n "$PLAT_REL" ]]; then
+            echo "[dash14] auditing fstab entries inside carrier PLATFORM ramdisk ($PLAT_REL):"
+            zstd -dc "$PLAT_REL" > "$STAGE_DIR/platform.raw.cpio" 2>/dev/null || cp "$PLAT_REL" "$STAGE_DIR/platform.raw.cpio"
+            python3 - "$STAGE_DIR/platform.raw.cpio" <<'PY'
+          import sys
+          with open(sys.argv[1], "rb") as f:
+              while True:
+                  hdr = f.read(110)
+                  if not hdr or len(hdr) != 110 or hdr[:6] not in (b"070701", b"070702"):
+                      break
+                  fields = [int(hdr[6 + i * 8:14 + i * 8], 16) for i in range(13)]
+                  filesize, namesize = fields[6], fields[11]
+                  name = f.read(namesize)[:-1].decode("utf-8", "surrogateescape")
+                  f.seek((-(110 + namesize)) % 4, 1)
+                  if name == "TRAILER!!!":
+                      break
+                  data = f.read(filesize)
+                  f.seek((-filesize) % 4, 1)
+                  if "fstab" in name:
+                      text = data.decode("utf-8", "replace")
+                      avb_lines = [l for l in text.splitlines() if ("avb" in l.lower() or "verity" in l.lower() or ",verify" in l.lower()) and not l.lstrip().startswith("#")]
+                      print(f"  [platform-fstab] {name}: lines={len(text.splitlines())}, non-comment avb/verity lines={len(avb_lines)}")
+                      for l in avb_lines[:10]:
+                          print(f"    AVB/VERITY: {l}")
+          PY
+            rm -f "$STAGE_DIR/platform.raw.cpio"
+          fi
+
+          # Fingerprint every non-recovery carrier file before replacement
+          find . -type f ! -path './vendor_boot.img' ! -path "./$REC_REL" | sort | xargs sha256sum > "$STAGE_DIR/carrier.orig.sha"
+
+          cp -f "$ZSTD_CPIO" "$REC_REL"
+          "$MAGISKBOOT" repack -n vendor_boot.img "$STAGE_DIR/repacked.raw.img"
+          REPACK_SIZE="$(stat -c '%s' "$STAGE_DIR/repacked.raw.img")"
+          echo "[dash14] repacked vendor_boot size: $REPACK_SIZE bytes"
+          (( REPACK_SIZE <= 67108864 )) || {
+            echo "Repacked vendor_boot exceeds 64 MiB partition limit: $REPACK_SIZE" >&2
+            exit 9
+          }
+
+          # Compute exact page-aligned v4 payload size before refreshing AVB hash footer
+          # vendor_boot_img_hdr_v4 offsets:
+          #   0:magic(8) 8:hdr_ver(4) 12:page_size(4) 24:vendor_ramdisk_size(4)
+          #   2096:header_size(4) 2100:dtb_size(4) 2112:vendor_ramdisk_table_size(4) 2124:bootconfig_size(4)
+          AVB_WORK="$STAGE_DIR/avb-work"
+          rm -rf "$AVB_WORK"
+          mkdir -p "$AVB_WORK"
+          AVB_IMG="$AVB_WORK/vendor_boot.img"
+          cp -f "$STAGE_DIR/repacked.raw.img" "$AVB_IMG"
+          PAYLOAD_SIZE="$(python3 - "$AVB_IMG" <<'PY'
+          import struct, sys
+          with open(sys.argv[1], "rb") as f:
+              hdr = f.read(2128)
+          magic, hdr_ver, page_size = struct.unpack("<8sII", hdr[:16])
+          assert magic == b"VNDRBOOT" and hdr_ver == 4, (magic, hdr_ver)
+          ramdisk_sz = struct.unpack("<I", hdr[24:28])[0]
+          hdr_sz = struct.unpack("<I", hdr[2096:2100])[0]
+          dtb_sz = struct.unpack("<I", hdr[2100:2104])[0]
+          tbl_sz = struct.unpack("<I", hdr[2112:2116])[0]
+          bootcfg_sz = struct.unpack("<I", hdr[2124:2128])[0]
+          assert hdr_sz >= 2128 and ramdisk_sz > 0 and dtb_sz > 0 and tbl_sz > 0, (hdr_sz, ramdisk_sz, dtb_sz, tbl_sz)
+          def align(n): return (n + page_size - 1) // page_size * page_size
+          total = align(hdr_sz) + align(ramdisk_sz) + align(dtb_sz) + align(tbl_sz) + align(bootcfg_sz)
+          print(total)
+          PY
+          )"
+          echo "[dash14] exact v4 vendor_boot payload size: $PAYLOAD_SIZE bytes"
+          (( PAYLOAD_SIZE <= 67108864 - 65536 )) || {
+            echo "Repacked payload too large for AVB footer within 64 MiB: $PAYLOAD_SIZE" >&2
+            exit 9
+          }
+
+          # Preserve original AVB hash footer policy (refresh if reference carried AVBf)
+          REF_MAGIC="$(tail -c 64 "$REF_IMG" | head -c 4)"
+          if [[ "$REF_MAGIC" == "AVBf" ]]; then
+            truncate -s "$PAYLOAD_SIZE" "$AVB_IMG"
+            AVB_INFO="$STAGE_DIR/ref.avb.info"
+            python3 "$AVBTOOL" info_image --image "$REF_IMG" > "$AVB_INFO"
+            cat "$AVB_INFO"
+            SALT="$(awk '/Salt:/ {print $2; exit}' "$AVB_INFO")"
+            HASH_ALG="$(awk '/Hash Algorithm:/ {print $3; exit}' "$AVB_INFO")"
+            HASH_ALG="${HASH_ALG:-sha256}"
+            AVB_ARGS=(
+              add_hash_footer
+              --image "$AVB_IMG"
+              --partition_name vendor_boot
+              --partition_size 67108864
+              --hash_algorithm "$HASH_ALG"
+              --algorithm NONE
+            )
+            if [[ -n "$SALT" ]]; then
+              AVB_ARGS+=(--salt "$SALT")
+            fi
+            while IFS= read -r prop_line; do
+              [[ -n "$prop_line" ]] || continue
+              AVB_ARGS+=(--prop "$prop_line")
+            done < <(python3 - "$AVB_INFO" <<'PY'
+          import re, sys
+          text = open(sys.argv[1]).read()
+          for k, v in re.findall(r"Prop:\s+([^\s]+)\s+->\s+'([^']*)'", text):
+              print(f"{k}:{v}")
+          PY
+            )
+            python3 "$AVBTOOL" "${AVB_ARGS[@]}"
+            python3 "$AVBTOOL" verify_image --image "$AVB_IMG"
+            echo "[dash14] verified refreshed AVB hash footer on $AVB_IMG"
+          else
+            truncate -s 67108864 "$AVB_IMG"
+            echo "[dash14] reference had no AVB footer; padded $AVB_IMG to 64 MiB"
+          fi
+          cp -f "$AVB_IMG" "$OUT_IMG"
+
+          # Final audit of produced .img: exact 64 MiB, byte-identical non-recovery carrier, exact raw recovery CPIO
+          [[ "$(stat -c '%s' "$OUT_IMG")" == "67108864" ]] || {
+            echo "Final IMG size mismatch!" >&2
+            exit 9
+          }
+          IMG_AUDIT="$STAGE_DIR/img-audit"
+          rm -rf "$IMG_AUDIT"
+          mkdir -p "$IMG_AUDIT"
+          cd "$IMG_AUDIT"
+          cp "$OUT_IMG" vendor_boot.img
+          unpack_vendor_boot "$MAGISKBOOT" vendor_boot.img
+          find . -type f ! -path './vendor_boot.img' ! -path "./$REC_REL" | sort | xargs sha256sum > "$STAGE_DIR/carrier.final.sha"
+          diff -u "$STAGE_DIR/carrier.orig.sha" "$STAGE_DIR/carrier.final.sha"
+          zstd -dc "$REC_REL" > "$STAGE_DIR/img-audit.raw.cpio"
+          IMG_RAW_SHA="$(sha256sum "$STAGE_DIR/img-audit.raw.cpio" | awk '{print $1}')"
+          [[ "$IMG_RAW_SHA" == "$RAW_SHA" ]] || {
+            echo "Final IMG recovery raw SHA mismatch: expected=$RAW_SHA actual=$IMG_RAW_SHA" >&2
+            exit 9
+          }
+          echo "[dash14] PASS IMG carrier audit: PLATFORM/DTB/bootconfig byte-identical, recovery exact"
+
+          # 4. Build official OrangeFox signed universal flashable ZIP (per-slot vendor_boot v4 ramdisk-only mode)
+          ZIP_WORK="$STAGE_DIR/zip-work"
+          rm -rf "$ZIP_WORK"
+          mkdir -p "$ZIP_WORK/sdcard/Fox" "$ZIP_WORK/META-INF/debug"
+          cp -p "$VENDOR_RECOVERY/Files/INSTALL.txt" "$ZIP_WORK/"
+          cp -p "$VENDOR_RECOVERY/Files/flash-ramdisk.sh" "$ZIP_WORK/"
+          cp -p "$VENDOR_RECOVERY/Files/flash-ramdisk.bat" "$ZIP_WORK/"
+          cp -p "$ZSTD_CPIO" "$ZIP_WORK/vendor_ramdisk_recovery.cpio"
+          cp -pr "$VENDOR_RECOVERY/installer/"* "$ZIP_WORK/"
+          cp -a "$VENDOR_RECOVERY/FoxFiles/" "$ZIP_WORK/sdcard/Fox/"
+
+          if [[ -f "$VENDOR_RECOVERY/prebuilt/arm64/magiskboot_updated" ]]; then
+            ARM64_MAGISKBOOT="$VENDOR_RECOVERY/prebuilt/arm64/magiskboot_updated"
+          else
+            ARM64_MAGISKBOOT="$VENDOR_RECOVERY/prebuilt/arm64/magiskboot"
+          fi
+          cp -pf "$ARM64_MAGISKBOOT" "$ZIP_WORK/magiskboot"
+          chmod 0755 "$ZIP_WORK/magiskboot"
+          echo "[dash14] bundled ARM64 magiskboot: $ARM64_MAGISKBOOT ($(sha256sum "$ZIP_WORK/magiskboot" | awk '{print $1}'))"
+          file "$ZIP_WORK/magiskboot"
+
+          # Clean unused addons matching Dash tree policy
+          rm -rf "$ZIP_WORK/sdcard/Fox/FoxFiles/AromaFM"
+          rm -f "$ZIP_WORK/sdcard/Fox/FoxFiles/"OF_initd*.zip
+
+          # Configure and patch official OrangeFox update-binary for dash vendor_boot v4 universal installs
+          UB="$ZIP_WORK/META-INF/com/google/android/update-binary"
+          python3 "$DEVICE_PATH/tools/patch-dash-update-binary.py" "$UB"
+          TDT="$(date +%Y%m%d)"
+          sed -i -e 's|^TARGET_DEVICE=.*|TARGET_DEVICE="dash"|' "$UB"
+          sed -i -e 's/RELEASE_VER/R12.0/' "$UB"
+          sed -i -e "s/TODAY/$TDT/" "$UB"
+          sed -i -e 's/^FOX_AB_DEVICE=.*/FOX_AB_DEVICE="1"/' "$UB"
+          sed -i -e 's/^FOX_VIRTUAL_AB_DEVICE=.*/FOX_VIRTUAL_AB_DEVICE="1"/' "$UB"
+          sed -i -e 's/^FOX_VENDOR_BOOT_RECOVERY=.*/FOX_VENDOR_BOOT_RECOVERY="1"/' "$UB"
+          sed -i -e 's/^FOX_VENDOR_BOOT_RECOVERY_V3_HDR=.*/FOX_VENDOR_BOOT_RECOVERY_V3_HDR="0"/' "$UB"
+          sed -i -e 's/^FOX_INSTALLER_VENDOR_BOOT_RAMDISK_INSTALL=.*/FOX_INSTALLER_VENDOR_BOOT_RAMDISK_INSTALL="1"/' "$UB"
+          sed -i -e 's|^FOX_SETTINGS_ROOT_DIRECTORY=.*|FOX_SETTINGS_ROOT_DIRECTORY="/persist"|' "$UB"
+          sed -i -e 's|^FOX_MISCELLANEOUS_ROOT_DIRECTORY=.*|FOX_MISCELLANEOUS_ROOT_DIRECTORY="/sdcard"|' "$UB"
+          bash -n "$UB"
+
+          # 4b. Emulate the exact bundled ARM64 magiskboot under QEMU on BOTH ZSTD and GZIP-recovery carriers
+          for mode in zstd-carrier gzip-carrier; do
+            QEMU_WORK="$STAGE_DIR/qemu-$mode"
+            rm -rf "$QEMU_WORK"
+            mkdir -p "$QEMU_WORK"
+            cd "$QEMU_WORK"
+
+            if [[ "$mode" == "zstd-carrier" ]]; then
+              cp "$REF_IMG" input.img
+            else
+              # Build a realistic 64 MiB simulated AOSP/Port-ROM vendor_boot whose original recovery ramdisk is GZIP
+              cp "$REF_IMG" base.img
+              unpack_vendor_boot "$MAGISKBOOT" base.img
+              base_rec="$(find_rec_rel)"
+              dd if=/dev/zero bs=1048576 count=1 status=none | gzip -c > "$base_rec"
+              "$MAGISKBOOT" repack -n base.img input.img
+              "$MAGISKBOOT" cleanup >/dev/null 2>&1 || true
+              rm -rf base.img vendor_ramdisk vendor_ramdisk_*.cpio ramdisk.cpio dtb bootconfig
+            fi
+
+            unpack_vendor_boot "$ZIP_WORK/magiskboot" input.img qemu-aarch64-static
+            q_rec="$(find_rec_rel)" || {
+              echo "ARM64 magiskboot failed to unpack $mode" >&2
+              exit 9
+            }
+            find . -type f ! -path './input.img' ! -path "./$q_rec" | sort | xargs sha256sum > "$STAGE_DIR/qemu-$mode.orig.sha"
+            cp -f "$ZIP_WORK/vendor_ramdisk_recovery.cpio" "$q_rec"
+            qemu-aarch64-static "$ZIP_WORK/magiskboot" repack -n input.img repacked.img
+            q_size="$(stat -c '%s' repacked.img)"
+            (( q_size <= 67108864 )) || {
+              echo "ARM64 magiskboot $mode repacked image exceeds 64 MiB: $q_size" >&2
+              exit 9
+            }
+
+            QEMU_VERIFY="$STAGE_DIR/qemu-$mode-verify"
+            rm -rf "$QEMU_VERIFY"
+            mkdir -p "$QEMU_VERIFY"
+            cd "$QEMU_VERIFY"
+            cp "$QEMU_WORK/repacked.img" verify.img
+            unpack_vendor_boot "$ZIP_WORK/magiskboot" verify.img qemu-aarch64-static
+            v_rec="$(find_rec_rel)"
+            find . -type f ! -path './verify.img' ! -path "./$v_rec" | sort | xargs sha256sum > "$STAGE_DIR/qemu-$mode.final.sha"
+            diff -u "$STAGE_DIR/qemu-$mode.orig.sha" "$STAGE_DIR/qemu-$mode.final.sha"
+            zstd -dc "$v_rec" > "$STAGE_DIR/qemu-$mode.raw.cpio"
+            q_sha="$(sha256sum "$STAGE_DIR/qemu-$mode.raw.cpio" | awk '{print $1}')"
+            [[ "$q_sha" == "$RAW_SHA" ]] || {
+              echo "ARM64 magiskboot $mode recovery SHA mismatch: expected=$RAW_SHA actual=$q_sha" >&2
+              exit 9
+            }
+            echo "[dash14] PASS ARM64 QEMU test ($mode): size=$q_size, carrier byte-identical, recovery ZSTD exact"
+          done
+
+          cd "$ZIP_WORK"
+          zip --exclude='*.git*' -r9 "$OUT_ZIP" . -z < "$VENDOR_RECOVERY/Files/INSTALL.txt"
+
+          # Sign ZIP with official OrangeFox zipsigner
+          export JAVA8="$(command -v java)"
+          bash "$VENDOR_RECOVERY/signature/sign_zip.sh" -z "$OUT_ZIP"
+
+          # Verify signed ZIP integrity & required entries
+          unzip -tq "$OUT_ZIP"
+          ZIP_LIST="$(unzip -Z1 "$OUT_ZIP")"
+          for req in \
+            'META-INF/MANIFEST.MF' \
+            'META-INF/CERT.SF' \
+            'META-INF/CERT.RSA' \
+            'META-INF/com/google/android/update-binary' \
+            'META-INF/com/google/android/updater-script' \
+            'vendor_ramdisk_recovery.cpio' \
+            'magiskboot'
+          do
+            grep -Fxq "$req" <<<"$ZIP_LIST" || {
+              echo "Missing expected entry in signed ZIP: $req" >&2
+              exit 9
+            }
+          done
+          echo "[dash14] PASS official OrangeFox signed ZIP audit: $OUT_ZIP"
+
+          # 5. Generate SHA256SUMS for final user-facing release files
+          (
+            cd "$ARTIFACT_DIR"
+            sha256sum "${OUT_BASE}.img" "${OUT_BASE}.zip" > SHA256SUMS
+          )
+          ls -lh "$ARTIFACT_DIR"
+          cat "$ARTIFACT_DIR/SHA256SUMS"
+
+      - name: Show post-build resources
+        if: always()
+        shell: bash
+        run: |
+          nproc || true
+          free -h || true
+          df -h / || true
+
+      - name: Upload OrangeFox release bundle
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: OrangeFox-R12.0-${{ env.FOX_BUILD_TYPE }}-dash-${{ github.run_id }}
+          path: ${{ env.ARTIFACT_DIR }}
+          if-no-files-found: error
+          retention-days: 14
