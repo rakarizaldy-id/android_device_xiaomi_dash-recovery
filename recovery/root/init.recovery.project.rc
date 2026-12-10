@@ -7,6 +7,7 @@ on early-init
     mkdir /mnt/vendor 0755 root system
     mkdir /mnt/vendor/persist 0771 root system
     mkdir /mnt/vendor/mi_ext 0755 root system
+    mkdir /mi_ext 0755 root root
     mkdir /odm 0755 root root
     mkdir /vendor_dlkm 0755 root root
 
