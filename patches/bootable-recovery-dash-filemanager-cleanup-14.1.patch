@@ -1,0 +1,92 @@
+--- a/gui/fileselector.cpp
++++ b/gui/fileselector.cpp
+@@ -40,11 +40,79 @@
+ #include "rapidxml.hpp"
+ #include "objects.hpp"
+ #include "../data.hpp"
++#include "../partitions.hpp"
+ #include "../twrp-functions.hpp"
+ #include "../adbbu/libtwadbbu.hpp"
+ 
+ int GUIFileSelector::mSortOrder = 0;
+ 
++static bool DashIsFileManagerSelector(const std::string& pathVar)
++{
++	return pathVar == "tw_file_location1" || pathVar == "tw_file_location2";
++}
++
++static bool DashHasPrefix(const std::string& value, const std::string& prefix)
++{
++	return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
++}
++
++static bool DashHasSuffix(const std::string& value, const std::string& suffix)
++{
++	return value.size() >= suffix.size() &&
++		value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
++}
++
++static bool DashIsAutoMountName(const std::string& name)
++{
++	if (!DashHasPrefix(name, "auto") || name.size() <= 4)
++		return false;
++
++	for (size_t i = 4; i < name.size(); ++i) {
++		if (name[i] == '-')
++			continue;
++		if (name[i] < '0' || name[i] > '9')
++			return false;
++	}
++	return true;
++}
++
++static bool DashHideFileManagerEntry(const std::string& folder, const std::string& name)
++{
++	if (folder == "/data" && name == "gsi_persistent_data")
++		return true;
++
++	if (folder != "/")
++		return false;
++
++	if (name == "FFiles")
++		return true;
++
++	if (DashIsAutoMountName(name)) {
++		TWPartition* part = PartitionManager.Find_Partition_By_Path("/" + name);
++		if (part != nullptr && !part->Is_Present)
++			return true;
++	}
++
++	if (name == "bin" || name == "bugreports" || name == "d" ||
++		name == "default.prop" || name == "etc" || name == "init" ||
++		name == "file_contexts" || name == "file_contexts.bin" ||
++		name == "init.real" || name == "kernelsu.ko" ||
++		name == "miui.factoryreset.fstab" || name == "miui.factoryreset.rc" ||
++		name == "prop.default" || name == "ramdisk-files.txt" ||
++		name == "ramdisk-files.sha256sum" || name == "sepolicy" ||
++		name == "twrp_ramdisk-timestamp")
++		return true;
++
++	if ((DashHasPrefix(name, "init.recovery.") && DashHasSuffix(name, ".rc")) ||
++		(DashHasPrefix(name, "relink_") && DashHasSuffix(name, "-timestamp")) ||
++		DashHasSuffix(name, "_file_contexts") ||
++		DashHasSuffix(name, "_property_contexts") ||
++		DashHasSuffix(name, "_service_contexts"))
++		return true;
++
++	return false;
++}
++
+ GUIFileSelector::GUIFileSelector(xml_node<>* node) : GUIScrollList(node)
+ {
+ 	xml_attribute<>* attr;
+@@ -366,7 +434,8 @@
+ 		if (showHiddenFiles == "0") {
+ 			if ( (folder == "/" && (data.fileName == "twres" || data.fileName == "tmp"))
+ 			||   (data.fileName != ".." && data.fileName.substr(0, 1) == ".")
+-			||    data.fileName == "lost+found" ) {
++			||    data.fileName == "lost+found"
++			||   (DashIsFileManagerSelector(mPathVar) && DashHideFileManagerEntry(folder, data.fileName)) ) {
+ 				hasHiddenFiles = true;
+ 				continue;
+ 			}

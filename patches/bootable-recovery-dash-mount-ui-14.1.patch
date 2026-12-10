@@ -1,0 +1,49 @@
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -2887,14 +2887,40 @@
+     {
+       for (iter = Partitions.begin(); iter != Partitions.end(); iter++)
+ 	{
+-	  if ((*iter)->Can_Be_Mounted)
++	  TWPartition* mount_part = *iter;
++	  if (!mount_part->Can_Be_Mounted)
++	    continue;
++
++	  // Keep recovery-owned/sensitive partitions mounted by the backend, but
++	  // do not expose manual toggles for them in the Mount UI.
++	  if (mount_part->Mount_Point == "/cache" ||
++	      mount_part->Mount_Point == "/persist" ||
++	      mount_part->Mount_Point == "/metadata")
++	    continue;
++
++	  if (mount_part->Removable && mount_part->Is_Storage)
+ 	    {
+-	      struct PartitionList part;
+-	      part.Display_Name = (*iter)->Display_Name;
+-	      part.Mount_Point = (*iter)->Mount_Point;
+-	      part.selected = (*iter)->Is_Mounted();
+-	      Partition_List->push_back(part);
++	      // Dynamic /autoN entries exist as fstab placeholders even when no
++	      // USB storage is connected. Show removable storage only when real.
++	      if (!mount_part->Is_Present)
++	        continue;
++	      // If the USB disk has a partition table, expose its actual
++	      // /autoN-X partitions instead of the whole-disk parent.
++	      if (!mount_part->Is_SubPartition && mount_part->Has_SubPartition)
++	        continue;
+ 	    }
++
++	  struct PartitionList part;
++	  part.Display_Name = mount_part->Display_Name;
++	  if (mount_part->Removable && mount_part->Is_Storage)
++	    {
++	      part.Display_Name = gui_parse_text("{@usb_storage}");
++	      if (mount_part->Storage_Name.compare(0, 8, "Storage ") == 0)
++	        part.Display_Name += mount_part->Storage_Name.substr(7);
++	    }
++	  part.Mount_Point = mount_part->Mount_Point;
++	  part.selected = mount_part->Is_Mounted();
++	  Partition_List->push_back(part);
+ 	}
+     }
+   else if (ListType == "part_option")

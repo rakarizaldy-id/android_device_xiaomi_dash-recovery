@@ -1,0 +1,26 @@
+--- a/gui/theme/portrait_hdpi/pages/advanced.xml
++++ b/gui/theme/portrait_hdpi/pages/advanced.xml
+@@ -481,23 +481,6 @@
+ 					<action function="page">mod_factory_rp</action>
+ 				</listitem>
+ 
+-				<listitem name="{@module_initd}">
+-					<condition var1="fox_vab_device" op="!=" var2="1"/>
+-					<condition var1="fileexists" var2="%of_initd_zip%"/>
+-					<icon res="archive"/>
+-					<action function="queueclear"/>
+-					<action function="set">fox_m_author=DarthJabba9</action>
+-					<action function="set">fox_m_name={@module_initd}</action>
+-					<action function="set">tw_file=OF_initd.zip</action>
+-					<action function="set">tw_filename=%of_initd_zip%</action>
+-					<action function="set">tw_filecheck=%tw_filename%</action>
+-					<action function="set">tw_zip_location=%fox_home_files%</action>
+-					<action function="set">fox_install_built_in_zip=1</action>
+-					<action function="queuezip"/>
+-					<action function="set">tw_notexistpage=fox_modules_confirm</action>
+-					<action function="set">tw_existpage=fox_modules_confirm</action>
+-					<action function="page">filecheck</action>
+-				</listitem>
+ 			</listbox>
+ 
+ 			<template name="base"/>

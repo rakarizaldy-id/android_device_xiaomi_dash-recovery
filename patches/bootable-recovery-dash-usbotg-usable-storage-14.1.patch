@@ -1,0 +1,21 @@
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -2972,7 +2972,7 @@
+ 	    {
+ 	      // Dynamic USB/XHCI fstab entries exist even with no media attached.
+ 	      // Keep absent placeholders out of every Select Storage dialog.
+-	      if (!storage_part->Is_Present || !storage_part->Can_Be_Mounted)
++	      if (!storage_part->Is_Present || !storage_part->Can_Be_Mounted || storage_part->Size == 0)
+ 	        continue;
+ 	      // Prefer the real partitions of a USB disk over its whole-disk
+ 	      // parent when a partition table has been discovered.
+@@ -3005,7 +3005,8 @@
+       for (iter = Partitions.begin(); iter != Partitions.end(); iter++)
+ 	{
+ 	  TWPartition* part_src = *iter;
+-	  if (!part_src->Is_Storage || !part_src->Removable || !part_src->Is_Present || !part_src->Can_Be_Mounted)
++	  if (!part_src->Is_Storage || !part_src->Removable || !part_src->Is_Present ||
++	      !part_src->Can_Be_Mounted || part_src->Size == 0)
+ 	    continue;
+ 
+ 	  // Skip a whole-disk parent when its actual partitions are already

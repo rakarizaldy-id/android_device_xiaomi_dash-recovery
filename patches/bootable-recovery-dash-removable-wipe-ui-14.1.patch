@@ -1,0 +1,41 @@
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -3046,12 +3046,32 @@
+ 		dalvik.selected = 0;
+ 		Partition_List->push_back(dalvik);
+ 		for (iter = Partitions.begin(); iter != Partitions.end(); iter++) {
+-			if ((*iter)->Wipe_Available_in_GUI && !(*iter)->Is_SubPartition) {
+-				struct PartitionList part;
+-				part.Display_Name = (*iter)->Display_Name;
+-				part.Mount_Point = (*iter)->Mount_Point;
+-				part.selected = 0;
+-				Partition_List->push_back(part);
++			TWPartition* wipe_part = *iter;
++			if (wipe_part->Wipe_Available_in_GUI) {
++				bool show_wipe_part = !wipe_part->Is_SubPartition;
++
++				// Dynamic removable storage entries are fstab placeholders until a
++				// real USB block device is present. Never expose absent /autoN
++				// parents in Advanced Wipe. If the device has a partition table,
++				// expose the actual /autoN-X subpartitions instead of the parent.
++				if (wipe_part->Removable && wipe_part->Is_Storage) {
++					show_wipe_part = wipe_part->Is_Present && !wipe_part->Has_SubPartition;
++					if (wipe_part->Is_SubPartition)
++						show_wipe_part = wipe_part->Is_Present;
++				}
++
++				if (show_wipe_part) {
++					struct PartitionList part;
++					part.Display_Name = wipe_part->Display_Name;
++					if (wipe_part->Removable && wipe_part->Is_Storage) {
++						part.Display_Name = gui_parse_text("{@usb_storage}");
++						if (wipe_part->Storage_Name.compare(0, 8, "Storage ") == 0)
++							part.Display_Name += wipe_part->Storage_Name.substr(7);
++					}
++					part.Mount_Point = wipe_part->Mount_Point;
++					part.selected = 0;
++					Partition_List->push_back(part);
++				}
+ 			}
+ 			if ((*iter)->Has_Android_Secure) {
+ 				struct PartitionList part;

@@ -1,0 +1,121 @@
+--- a/gui/theme/portrait_hdpi/resources/vars.xml
++++ b/gui/theme/portrait_hdpi/resources/vars.xml
+@@ -196,6 +196,12 @@
+ 		
+ 		<!-- Splash -->
+ 		<variable name="spl_preview_h" value="720"/>
++		<!-- Dash preview: 720 * 1080 / 2339 ~= 332 -->
++		<variable name="spl_preview_w" value="332"/>
++		<variable name="spl_preview_x" value="374"/>
++		<variable name="spl_preview_right_x" value="706"/>
++		<variable name="spl_preview_scale" value="0.307824"/>
++		<variable name="spl_preview_logo_scale" value="0.615648"/>
+ 		<variable name="spl_preview_bg" value="%screen_h%-%row4_3_y%"/>
+ 		<variable name="spl_list_h" value="%screen_min_cut%-1104"/>
+ 		
+--- a/gui/theme/portrait_hdpi/resources/images.xml
++++ b/gui/theme/portrait_hdpi/resources/images.xml
+@@ -61,10 +61,14 @@
+ 
+ 		<!-- Splash Preview -->
+ 		<image name="splash_user" filename="Splash/user" retainaspect="1"/>
++		<image name="splash_user_preview" filename="Splash/user" retainaspect="1" scale="%spl_preview_scale%"/>
+ 		<image name="splash_bg" filename="Splash/original" retainaspect="1"/>
+ 		<image name="splash_logo_d" filename="SVG/Logos/logo_d.svg" retainaspect="1" scale="2.0"/>
+ 		<image name="splash_logo_o" filename="SVG/Logos/logo_o.svg" retainaspect="1" scale="2.0"/>
+ 		<image name="splash_logo_w" filename="SVG/Logos/logo_w.svg" retainaspect="1" scale="2.0"/>
++		<image name="splash_logo_d_preview" filename="SVG/Logos/logo_d.svg" retainaspect="1" scale="%spl_preview_logo_scale%"/>
++		<image name="splash_logo_o_preview" filename="SVG/Logos/logo_o.svg" retainaspect="1" scale="%spl_preview_logo_scale%"/>
++		<image name="splash_logo_w_preview" filename="SVG/Logos/logo_w.svg" retainaspect="1" scale="%spl_preview_logo_scale%"/>
+ 		
+ 		<!-- Workshop -->
+ 		<image name="style_black" filename="SVG/Workshop/selector.svg" retainaspect="1" tint="#000000"/>
+--- a/gui/theme/portrait_hdpi/pages/templates/templates.xml
++++ b/gui/theme/portrait_hdpi/pages/templates/templates.xml
+@@ -700,60 +700,67 @@
+ 		</template>
+ 
+ 		<template name="splash_preview">
++			<!-- Keep the editor background separate from the phone-shaped preview. -->
++			<fill color="%background%">
++				<placement x="0" y="%ab_h%" w="%screen_w%" h="%spl_preview_h%"/>
++			</fill>
++
+ 			<fill color="#ed6f02">
+ 				<condition var1="spl_bg_color" var2="#ED6F02"/>
+-				<placement x="0" y="%ab_h%" w="%screen_w%" h="%spl_preview_h%"/>
++				<placement x="%spl_preview_x%" y="%ab_h%" w="%spl_preview_w%" h="%spl_preview_h%"/>
+ 			</fill>
+ 			<fill color="#202124">
+ 				<condition var1="spl_bg_color" var2="#202124"/>
+-				<placement x="0" y="%ab_h%" w="%screen_w%" h="%spl_preview_h%"/>
++				<placement x="%spl_preview_x%" y="%ab_h%" w="%spl_preview_w%" h="%spl_preview_h%"/>
+ 			</fill>
+ 			<fill color="#1e1f22">
+ 				<condition var1="spl_bg_color" var2="#1E1F22"/>
+-				<placement x="0" y="%ab_h%" w="%screen_w%" h="%spl_preview_h%"/>
++				<placement x="%spl_preview_x%" y="%ab_h%" w="%spl_preview_w%" h="%spl_preview_h%"/>
+ 			</fill>
+ 			<fill color="#000000">
+ 				<condition var1="spl_bg_color" var2="#000000"/>
+-				<placement x="0" y="%ab_h%" w="%screen_w%" h="%spl_preview_h%"/>
++				<placement x="%spl_preview_x%" y="%ab_h%" w="%spl_preview_w%" h="%spl_preview_h%"/>
+ 			</fill>
+ 			<fill color="#ffffff">
+ 				<condition var1="spl_bg_color" var2="#FFFFFF"/>
+-				<placement x="0" y="%ab_h%" w="%screen_w%" h="%spl_preview_h%"/>
++				<placement x="%spl_preview_x%" y="%ab_h%" w="%spl_preview_w%" h="%spl_preview_h%"/>
+ 			</fill>
+ 			<fill color="%accent%">
+ 				<condition var1="spl_bg_color" var2="%accent%"/>
+-				<placement x="0" y="%ab_h%" w="%screen_w%" h="%spl_preview_h%"/>
++				<placement x="%spl_preview_x%" y="%ab_h%" w="%spl_preview_w%" h="%spl_preview_h%"/>
+ 			</fill>
+-			
+-			<!--image>
+-				<condition var1="spl_bg_on" var2="0"/>
+-				<condition var1="spl_bg_color" var2="#00000000"/>
+-				<image resource="splash_bg"/>
+-				<placement x="%center_x%" y="%row2_3_y%" placement="4"/>
+-			</image-->
++
++			<!-- The color is an underlay. A selected image stays visible on top. -->
+ 			<image>
+ 				<condition var1="spl_bg_on" var2="1"/>
+-				<condition var1="spl_bg_color" var2="#00000000"/>
+-				<image resource="splash_user"/>
++				<image resource="splash_user_preview"/>
+ 				<placement x="%center_x%" y="%row2_3_y%" placement="4"/>
+ 			</image>
+-			
++
+ 			<image>
+ 				<condition var1="spl_logo_type" var2="w"/>
+-				<image resource="splash_logo_w"/>
++				<image resource="splash_logo_w_preview"/>
+ 				<placement x="%center_x%" y="%row2_3_y%" placement="4"/>
+ 			</image>
+ 			<image>
+ 				<condition var1="spl_logo_type" var2="d"/>
+-				<image resource="splash_logo_d"/>
++				<image resource="splash_logo_d_preview"/>
+ 				<placement x="%center_x%" y="%row2_3_y%" placement="4"/>
+ 			</image>
+ 			<image>
+ 				<condition var1="spl_logo_type" var2="o"/>
+-				<image resource="splash_logo_o"/>
++				<image resource="splash_logo_o_preview"/>
+ 				<placement x="%center_x%" y="%row2_3_y%" placement="4"/>
+ 			</image>
+ 
++			<!-- Clip oversized preview resources to the Dash screen frame. -->
++			<fill color="%background%">
++				<placement x="0" y="%ab_h%" w="%spl_preview_x%" h="%spl_preview_h%"/>
++			</fill>
++			<fill color="%background%">
++				<placement x="%spl_preview_right_x%" y="%ab_h%" w="%spl_preview_x%" h="%spl_preview_h%"/>
++			</fill>
++
+ 			<fill color="%background%">
+ 				<placement x="0" y="%row4_3_y%" w="%screen_w%" h="%spl_preview_bg%"/>
+ 			</fill>

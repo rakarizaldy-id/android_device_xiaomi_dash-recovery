@@ -1,0 +1,47 @@
+--- a/gui/theme/portrait_hdpi/pages/advanced.xml
++++ b/gui/theme/portrait_hdpi/pages/advanced.xml
+@@ -4,7 +4,6 @@
+ 		<page name="advanced">
+ 			<action>
+ 				<action function="set">nav_panel_id=3</action>
+-				<action function="set">aroma_help=0</action>
+ 			</action>
+ 
+ 			<text style="caption">
+@@ -412,7 +411,6 @@
+ 		<page name="fox_modules">
+ 			<action>
+ 				<action function="set">install_back=fox_modules</action>
+-				<action function="set">aroma_help=0</action>
+ 			</action>
+ 
+ 			<!-- fox_modules_confirm located in install.xml -->
+@@ -500,28 +498,6 @@
+ 					<action function="set">tw_existpage=fox_modules_confirm</action>
+ 					<action function="page">filecheck</action>
+ 				</listitem>
+-				<listitem name="AromaFM">
+-					<condition var1="aroma_help" op="!=" var2="1"/>
+-					<condition var1="fileexists" var2="%aroma_fm_zip%"/>
+-					<icon res="files"/>
+-					<action function="set">aroma_help=1</action>
+-				</listitem>
+-				<listitem name="{@aroma_help}">
+-					<condition var1="aroma_help" var2="1"/>
+-					<icon res="files"/>
+-					<action function="queueclear"/>
+-					<action function="set">tw_signed_zip_verify_tmp=%tw_signed_zip_verify%</action>
+-					<action function="set">tw_signed_zip_verify=0</action>
+-					<action function="set">fox_inject_after_zip_tmp=%fox_inject_after_zip%</action>
+-					<action function="set">fox_inject_after_zip=0</action>
+-					<action function="set">tw_screen_timeout_temp=%tw_screen_timeout_secs%</action>
+-					<action function="set">tw_screen_timeout_secs=0</action>
+-					<action function="set">tw_filename=%aroma_fm_zip%</action>
+-					<action function="set">qcount_temp=1</action>
+-					<action function="set">fox_install_built_in_zip=1</action>
+-					<action function="queuezip"/>
+-					<action function="flash">aroma_busy</action>
+-				</listitem>
+ 			</listbox>
+ 
+ 			<template name="base"/>

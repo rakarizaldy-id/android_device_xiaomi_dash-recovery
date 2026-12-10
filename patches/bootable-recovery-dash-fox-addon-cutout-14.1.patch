@@ -1,0 +1,71 @@
+--- a/gui/theme/portrait_hdpi/pages/advanced.xml
++++ b/gui/theme/portrait_hdpi/pages/advanced.xml
+@@ -419,28 +419,11 @@
+ 
+ 			<text style="caption">
+ 				<placement x="%gl_text_x%" y="%row1_1_y%"/>
+-				<text>Magisk</text>
++				<text>{@cust_oth}</text>
+ 			</text>
+ 
+ 			<listbox style="group_list">
+-				<placement x="0" y="%row1_2_y%" w="%screen_w%" h="%bl_h2%"/>
+-				<listitem name="{@module_install} Magisk %magisk_ver%">
+-					<icon res="archive"/>
+-					<action function="page">mod_magisk</action>
+-				</listitem>
+-				<listitem name="{@module_uninstall} Magisk">
+-					<icon res="archive"/>
+-					<action function="page">mod_unmagisk</action>
+-				</listitem>
+-			</listbox>
+-
+-			<text style="caption">
+-				<placement x="%gl_text_x%" y="%row3_1a_y%"/>
+-				<text>{@cust_oth}</text>
+-			</text>
+-
+-			<listbox style="group_list">
+-				<placement x="0" y="%row3_2a_y%" w="%screen_w%" h="%bl_h4%"/>
++				<placement x="0" y="%row1_2_y%" w="%screen_w%" h="%bl_h4%"/>
+ 				<listitem name="{@module_of_set}">
+ 					<condition var1="fileexists" var2="/FFiles/OF_backup_settings/OF_backup_settings.zip"/>
+ 					<icon res="archive"/>
+@@ -541,37 +524,6 @@
+ 				</listitem>
+ 			</listbox>
+ 
+-            <text style="caption">
+-                <condition var1="fox_vab_device" var2="1"/>
+-                <condition var1="fox_support_ksu" var2="1"/>
+-                <placement x="%gl_text_x%" y="%row7_1a_y%"/>
+-                <text>Other root: needs supported kernel</text>
+-            </text>
+-
+-            <listbox style="btn_list">
+-                <condition var1="fox_vab_device" var2="1"/>
+-                <condition var1="fox_support_ksu" var2="1"/>
+-                <placement x="0" y="%row7_2a_y%" w="%screen_w%" h="%bl_h4%"/>
+-
+-                <listitem name="{@module_install} KernelSU %ksu_ver%">
+-                    <condition var1="fileexists" var2="/FFiles/KernelSU/KernelSU_Installer.zip"/>
+-                    <icon res="archive"/>
+-                    <action function="page">mod_kernelsu</action>
+-                </listitem>
+-
+-                <listitem name="{@module_install} KernelSU Next %ksun_ver%">
+-                    <condition var1="fileexists" var2="/FFiles/KernelSU/KernelSU_Next_Installer.zip"/>
+-                    <icon res="archive"/>
+-                    <action function="page">mod_kernelsu_next</action>
+-                </listitem>
+-
+-                <listitem name="{@module_install} SukiSU Ultra %ssu_ver%">
+-                    <condition var1="fileexists" var2="/FFiles/KernelSU/KernelSU_Suki_Installer.zip"/>
+-                    <icon res="archive"/>
+-                    <action function="page">mod_sukisu</action>
+-                </listitem>
+-            </listbox>
+-
+ 			<template name="base"/>
+ 
+ 			<text style="text_ab_title">

@@ -1,0 +1,1166 @@
+--- a/Android.mk
++++ b/Android.mk
+@@ -338,12 +338,24 @@
+     LOCAL_C_INCLUDES += system/core/libmodprobe/include
+     LOCAL_STATIC_LIBRARIES += libmodprobe
+     LOCAL_CFLAGS += -DTW_LOAD_VENDOR_MODULES=$(TW_LOAD_VENDOR_MODULES)
++    ifneq ($(TW_LOAD_VENDOR_MODULES_DEFERRED),)
++        LOCAL_CFLAGS += -DTW_LOAD_VENDOR_MODULES_DEFERRED=$(TW_LOAD_VENDOR_MODULES_DEFERRED)
++    endif
++    ifeq ($(TW_LOAD_VENDOR_MODULES_SELECTIVE_COPY),true)
++        LOCAL_CFLAGS += -DTW_LOAD_VENDOR_MODULES_SELECTIVE_COPY
++    endif
+     ifeq ($(TW_LOAD_VENDOR_MODULES_EXCLUDE_GKI),true)
+         LOCAL_CFLAGS += -DTW_LOAD_VENDOR_MODULES_EXCLUDE_GKI
+     endif
+     ifeq ($(TW_LOAD_VENDOR_BOOT_MODULES),true)
+         LOCAL_CFLAGS += -DTW_LOAD_VENDOR_BOOT_MODULES
+     endif
++endif
++ifeq ($(TW_PREDECRYPT_INIT_SYNC),true)
++    LOCAL_CFLAGS += -DTW_PREDECRYPT_INIT_SYNC
++endif
++ifeq ($(TW_DASH_MANUAL_REFLASH_CURRENT_DEFAULT),true)
++    LOCAL_CFLAGS += -DTW_DASH_MANUAL_REFLASH_CURRENT_DEFAULT
+ endif
+ ifeq ($(TW_INCLUDE_CRYPTO), true)
+     LOCAL_CFLAGS += -DTW_INCLUDE_CRYPTO -DUSE_FSCRYPT -Wno-macro-redefined
+@@ -411,6 +426,9 @@
+ endif
+ ifneq ($(TW_DEFAULT_BRIGHTNESS),)
+ 	LOCAL_CFLAGS += -DTW_DEFAULT_BRIGHTNESS=$(TW_DEFAULT_BRIGHTNESS)
++endif
++ifneq ($(TW_FORCE_BOOT_BRIGHTNESS),)
++	LOCAL_CFLAGS += -DTW_FORCE_BOOT_BRIGHTNESS=$(TW_FORCE_BOOT_BRIGHTNESS)
+ endif
+ ifeq ($(TW_USE_LEGACY_BATTERY_SERVICES),true)
+     LOCAL_CFLAGS += -DTW_USE_LEGACY_BATTERY_SERVICES
+--- a/data.cpp
++++ b/data.cpp
+@@ -1276,7 +1276,7 @@
+   mPersist.SetValue(TW_TIME_ZONE_GUISEL, OF_DEFAULT_TIMEZONE);
+   mPersist.SetValue(TW_TIME_ZONE_GUIOFFSET, "0");
+   mPersist.SetValue(TW_TIME_ZONE_GUIDST, "1");
+-  #ifdef OF_NO_REFLASH_CURRENT_ORANGEFOX
++  #if defined(OF_NO_REFLASH_CURRENT_ORANGEFOX) || defined(TW_DASH_MANUAL_REFLASH_CURRENT_DEFAULT)
+ 	mPersist.SetValue(TW_AUTO_REFLASHTWRP_VAR, "0");
+   #else
+ 	mPersist.SetValue(TW_AUTO_REFLASHTWRP_VAR, "1");
+--- a/gui/action.cpp
++++ b/gui/action.cpp
+@@ -249,6 +249,7 @@
+       ADD_ACTION(unmapsuperdevices);
+       ADD_ACTION(disableled);
+       ADD_ACTION(flashlight);
++      ADD_ACTION(usbquickaccess);
+ 
+ 	  //fordownloads actions
+       ADD_ACTION(fileextension);
+@@ -721,6 +722,41 @@
+   property_set("orangefox.action_complete", "0");
+   std::string page_name = gui_parse_text(arg);
+   return gui_changePage(page_name);
++}
++
++int GUIAction::usbquickaccess(std::string arg)
++{
++  std::vector<PartitionList> usb;
++  PartitionManager.Get_Partition_List("usb_storage", &usb);
++  DataManager::SetValue("tw_usb_storage_count", static_cast<int>(usb.size()));
++
++  if (usb.empty()) {
++    gui_msg(Msg(msg::kWarning, "no_usb_storage=No usable USB storage found."));
++    return 0;
++  }
++
++  if (usb.size() > 1)
++    return gui_changePage(arg == "path" ? "select_usb_path" : "select_usb_filemanager");
++
++  const std::string path = usb.front().Mount_Point;
++  if (!PartitionManager.Mount_By_Path(path, false)) {
++    gui_msg(Msg(msg::kWarning, "unable_to_mount_storage=Unable to mount storage"));
++    return 0;
++  }
++
++  DataManager::SetValue("tw_reload_fm", 1);
++  if (arg == "path") {
++    DataManager::SetValue("tw_zip_location_tmp", path);
++    DataManager::SetValue("location_input_tmp", path);
++    std::string back = DataManager::GetStrValue("sp_back");
++    if (back.empty())
++      back = "select_path";
++    return gui_changePage(back);
++  }
++
++  DataManager::SetValue("tw_file_location1", path);
++  DataManager::SetValue("tw_file_location1_tmp", path);
++  return gui_changePage("filemanagerlist");
+ }
+ 
+ int GUIAction::reload(std::string arg __unused)
+--- a/gui/objects.hpp
++++ b/gui/objects.hpp
+@@ -363,6 +363,7 @@
+ 	int home(std::string arg);
+ 	int key(std::string arg);
+ 	int page(std::string arg);
++	int usbquickaccess(std::string arg);
+ 	int reload(std::string arg);
+ 	int check_and_reload(std::string arg);
+ 	int readBackup(std::string arg);
+--- a/gui/pages.cpp
++++ b/gui/pages.cpp
+@@ -1398,6 +1398,11 @@
+ }
+ 
+ void PageManager::LoadLanguage(string filename) {
++	// Older OrangeFox settings may persist English as en_US, while the
++	// canonical built-in English resource is languages/en.xml.
++	if (filename == "en_US")
++		filename = "en";
++
+ 	string actual_filename;
+ 	if (TWFunc::Path_Exists(TWRES "customlanguages/" + filename + ".xml"))
+ 		actual_filename = TWRES "customlanguages/" + filename + ".xml";
+--- a/gui/partitionlist.cpp
++++ b/gui/partitionlist.cpp
+@@ -149,11 +149,6 @@
+ 		SetVisibleListLocation(0);
+ 		updateList = false;
+ 		mUpdate = 1;
+-		// Dash USB quick access: with one usable volume the picker is redundant.
+-		// NotifySelect updates the existing XML variable, whose modified-action
+-		// returns immediately to File Manager / Select Path.
+-		if (ListType == "usb_storage" && mList.size() == 1 && !mVariable.empty())
+-			NotifySelect(0);
+ 		if (ListType == "backup" || ListType == "flashimg")
+ 			MatchList();
+ 	}
+--- a/gui/theme/portrait_hdpi/pages/templates/templates.xml
++++ b/gui/theme/portrait_hdpi/pages/templates/templates.xml
+@@ -27,7 +27,7 @@
+ 				</listitem>
+ 				<listitem name="{@usb_storage}">
+ 					<icon res="usb"/>
+-					<action function="page">select_usb_filemanager</action>
++					<action function="usbquickaccess">filemanager</action>
+ 				</listitem>
+ 				<listitem name="{@data_users}">
+ 					<icon res="group"/>
+@@ -85,7 +85,7 @@
+ 				</listitem>
+ 				<listitem name="{@usb_storage}">
+ 					<icon res="usb"/>
+-					<action function="page">select_usb_path</action>
++					<action function="usbquickaccess">path</action>
+ 				</listitem>
+ 			</listbox>
+ 
+--- a/kernel_module_loader.cpp
++++ b/kernel_module_loader.cpp
+@@ -3,16 +3,110 @@
+ #include "variables.h"
+ #include "data.hpp"
+ 
+-const std::vector<std::string> kernel_modules_requested = TWFunc::split_string(EXPAND(TW_LOAD_VENDOR_MODULES), ' ', true);
+-
++#include <algorithm>
++#include <cerrno>
++#include <cstring>
++#include <sys/mount.h>
++#include <map>
++#include <set>
++
++const std::vector<std::string> kernel_modules_requested =
++	TWFunc::split_string(EXPAND(TW_LOAD_VENDOR_MODULES), ' ', true);
++#ifdef TW_LOAD_VENDOR_MODULES_DEFERRED
++const std::vector<std::string> kernel_modules_deferred =
++	TWFunc::split_string(EXPAND(TW_LOAD_VENDOR_MODULES_DEFERRED), ' ', true);
++#endif
++
++namespace {
++
++std::string Module_Basename(const std::string& path) {
++	auto pos = path.find_last_of('/');
++	std::string name = (pos == std::string::npos) ? path : path.substr(pos + 1);
++	if (!name.empty() && !android::base::EndsWith(name, ".ko"))
++		name += ".ko";
++	return name;
++}
++std::string Kernel_Module_Name(const std::string& module) {
++	std::string name = Module_Basename(module);
++	if (android::base::EndsWith(name, ".ko"))
++		name.resize(name.size() - 3);
++	std::replace(name.begin(), name.end(), '-', '_');
++	return name;
++}
++
++std::set<std::string> Build_Dependency_Closure(
++		const std::string& module_dir,
++		const std::vector<std::string>& requested_modules) {
++	std::set<std::string> selected;
++	for (const auto& module : requested_modules)
++		selected.insert(Module_Basename(module));
++
++	std::map<std::string, std::vector<std::string>> dependencies;
++	std::string dep_contents;
++	if (android::base::ReadFileToString(module_dir + "/modules.dep", &dep_contents)) {
++		for (const auto& line : android::base::Split(dep_contents, "\n")) {
++			auto colon = line.find(':');
++			if (colon == std::string::npos)
++				continue;
++			std::string module =
++				Module_Basename(android::base::Trim(line.substr(0, colon)));
++			for (const auto& dep : android::base::Split(
++					 android::base::Trim(line.substr(colon + 1)), " ")) {
++				if (!dep.empty())
++					dependencies[module].push_back(Module_Basename(dep));
++			}
++		}
++	}
++
++	std::string softdep_contents;
++	std::vector<std::string> softdep_lines;
++	if (android::base::ReadFileToString(
++			module_dir + "/modules.softdep", &softdep_contents))
++		softdep_lines = android::base::Split(softdep_contents, "\n");
++
++	bool changed;
++	do {
++		changed = false;
++		std::vector<std::string> current(selected.begin(), selected.end());
++		for (const auto& module : current) {
++			auto found = dependencies.find(module);
++			if (found == dependencies.end())
++				continue;
++			for (const auto& dep : found->second) {
++				if (selected.insert(dep).second)
++					changed = true;
++			}
++		}
++
++		for (const auto& line : softdep_lines) {
++			auto fields = android::base::Split(android::base::Trim(line), " ");
++			if (fields.size() < 3 || fields[0] != "softdep")
++				continue;
++			if (selected.find(Module_Basename(fields[1])) == selected.end())
++				continue;
++			for (size_t i = 2; i < fields.size(); ++i) {
++				if (fields[i].empty() || fields[i] == "pre:" ||
++						fields[i] == "post:")
++					continue;
++				if (selected.insert(Module_Basename(fields[i])).second)
++					changed = true;
++			}
++		}
++	} while (changed);
++
++	return selected;
++}
++
++} // namespace
+ BOOT_MODE KernelModuleLoader::Get_Boot_Mode() {
+ 	std::string cmdline;
+ 	std::string bootconfig;
+ 	android::base::ReadFileToString("/proc/bootconfig", &bootconfig);
+ 	android::base::ReadFileToString("/proc/cmdline", &cmdline);
+ 
+-	if (cmdline.find("twrpfastboot=1") != std::string::npos && (bootconfig.find("androidboot.force_normal_boot = \"1\"") != std::string::npos ||
+-		cmdline.find("androidboot.force_normal_boot=1") != std::string::npos))
++	if (cmdline.find("twrpfastboot=1") != std::string::npos &&
++		(bootconfig.find("androidboot.force_normal_boot = \"1\"") != std::string::npos ||
++		 cmdline.find("androidboot.force_normal_boot=1") != std::string::npos))
+ 		return RECOVERY_FASTBOOT_MODE;
+ 	else if (android::base::GetProperty(TW_FASTBOOT_MODE_PROP, "0") == "1")
+ 		return FASTBOOTD_MODE;
+@@ -21,70 +115,83 @@
+ }
+ 
+ bool KernelModuleLoader::Load_Vendor_Modules() {
+-	// check /lib/modules (ramdisk vendor_boot)
+-	// check /lib/modules/N.N (ramdisk vendor_boot)
+-	// check /lib/modules/N.N-gki (ramdisk vendor_boot)
+-	// check /vendor/lib/modules (ramdisk)
+-	// check /vendor/lib/modules/1.1 (ramdisk prebuilt modules)
+-	// check /vendor/lib/modules/N.N (vendor mounted)
+-	// check /vendor/lib/modules/N.N-gki (vendor mounted)
+-	// check /vendor_dlkm/lib/modules (vendor_dlkm mounted)
+-	if (android::base::GetBoolProperty(TW_MODULES_MOUNTED_PROP, false)) return true;
++	return Load_Module_Set(
++		kernel_modules_requested, TW_MODULES_MOUNTED_PROP, true, true);
++}
++
++#ifdef TW_LOAD_VENDOR_MODULES_DEFERRED
++bool KernelModuleLoader::Load_Deferred_Vendor_Modules() {
++	return Load_Module_Set(
++		kernel_modules_deferred, "twrp.modules.deferred.loaded", false, false);
++}
++#endif
++bool KernelModuleLoader::Load_Module_Set(
++		const std::vector<std::string>& requested_modules,
++		const std::string& state_property,
++		bool run_beforemodules,
++		bool request_control_fallback) {
++	if (android::base::GetBoolProperty(state_property, false))
++		return true;
++
++	auto pending = Skip_Loaded_Kernel_Modules(requested_modules);
++	if (pending.empty()) {
++		android::base::SetProperty(state_property, "true");
++		return true;
++	}
++
+ 	int modules_loaded = 0;
+-
+-	LOGINFO("Attempting to load modules\n");
++	LOGINFO("Attempting to load %zu requested modules (%s)\n",
++		requested_modules.size(), run_beforemodules ? "early" : "deferred");
++
+ 	std::string vendor_base_dir(VENDOR_MODULE_DIR);
+ 	std::string base_dir(VENDOR_BOOT_MODULE_DIR);
+ 	std::string vendor_dlkm_base_dir(VENDOR_DLKM_MODULE_DIR);
+ 	std::vector<std::string> module_dirs;
+ 	std::vector<std::string> vendor_module_dirs;
+-
+ 	TWPartition* ven = PartitionManager.Find_Partition_By_Path("/vendor");
+ 	TWPartition* ven_dlkm = PartitionManager.Find_Partition_By_Path("/vendor_dlkm");
+ 	vendor_module_dirs.push_back(VENDOR_MODULE_DIR);
+ 	vendor_module_dirs.push_back(vendor_base_dir + "/1.1");
+-
+ 	module_dirs.push_back(base_dir);
+ 
+ 	struct utsname uts;
+-	if (uname(&uts)) {
++	if (uname(&uts))
+ 		LOGERR("Unable to query kernel for version info\n");
+-	}
+ 
+ 	std::string rls(uts.release);
+ 	std::vector<std::string> release = TWFunc::split_string(rls, '.', true);
+-	int expected_module_count = kernel_modules_requested.size();
+-	module_dirs.push_back(base_dir + "/" + release[0] + "." + release[1]);
++	if (release.size() >= 2) {
++		module_dirs.push_back(base_dir + "/" + release[0] + "." + release[1]);
+ #ifndef TW_LOAD_VENDOR_MODULES_EXCLUDE_GKI
+-	std::string gki = "/" + release[0] + "." + release[1] + "-gki";
+-	module_dirs.push_back(base_dir + gki);
+-	vendor_module_dirs.push_back(vendor_base_dir + gki);
+-#endif
+-
+-	TWFunc::RunFoxScript("/system/bin/beforemodules.sh", "");
++		std::string gki = "/" + release[0] + "." + release[1] + "-gki";
++		module_dirs.push_back(base_dir + gki);
++		vendor_module_dirs.push_back(vendor_base_dir + gki);
++#endif
++	}
++
++	if (run_beforemodules)
++		TWFunc::RunFoxScript("/system/bin/beforemodules.sh", "");
+ 
+ 	switch(Get_Boot_Mode()) {
+ 		case RECOVERY_FASTBOOT_MODE:
+-			/* On bootmode: once, there is not always stock kernel
+-			 * so try only with twrp prebuilt modules.
+-			 */
+-			for (auto&& module_dir:vendor_module_dirs) {
+-				modules_loaded += Try_And_Load_Modules(module_dir, false);
+-				if (modules_loaded >= expected_module_count) goto exit;
++			for (auto&& module_dir : vendor_module_dirs) {
++				modules_loaded += Try_And_Load_Modules(
++					module_dir, false, requested_modules);
++				if (Skip_Loaded_Kernel_Modules(requested_modules).empty())
++					goto exit;
+ 			}
+ 			break;
+ 
+ 		case FASTBOOTD_MODE:
+ 		case RECOVERY_IN_BOOT_MODE:
+ #ifdef TW_LOAD_VENDOR_BOOT_MODULES
+-			for (auto&& module_dir:module_dirs) {
+-				modules_loaded += Try_And_Load_Modules(module_dir, false);
+-				if (modules_loaded >= expected_module_count) goto exit;
+-			}
+-#endif
+-			/* In both mode vendor_boot or vendor modules are used
+-			 * Because Ramdisk is flashed in both.
+-			 */
++			for (auto&& module_dir : module_dirs) {
++				modules_loaded += Try_And_Load_Modules(
++					module_dir, false, requested_modules);
++				if (Skip_Loaded_Kernel_Modules(requested_modules).empty())
++					goto exit;
++			}
++#endif
+ 			break;
+ 	}
+ 
+@@ -97,13 +204,15 @@
+ 		ven_dlkm->Mount(true);
+ 	}
+ 
+-	for (auto&& module_dir:vendor_module_dirs) {
+-		modules_loaded += Try_And_Load_Modules(module_dir, true);
+-		if (modules_loaded >= expected_module_count) goto exit;
+-	}
+-
+-	modules_loaded += Try_And_Load_Modules(vendor_dlkm_base_dir, true);
+-	if (modules_loaded >= expected_module_count) goto exit;
++	for (auto&& module_dir : vendor_module_dirs) {
++		modules_loaded += Try_And_Load_Modules(
++			module_dir, true, requested_modules);
++		if (Skip_Loaded_Kernel_Modules(requested_modules).empty())
++			goto exit;
++	}
++
++	modules_loaded += Try_And_Load_Modules(
++		vendor_dlkm_base_dir, true, requested_modules);
+ 
+ exit:
+ 	if (ven)
+@@ -111,110 +220,151 @@
+ 	if (ven_dlkm)
+ 		ven_dlkm->UnMount(false, MNT_DETACH);
+ 
+-	if (modules_loaded == 0)
+-		DataManager::SetValue("of_request_switch_control_mode" , "1");
+-
+-	android::base::SetProperty(TW_MODULES_MOUNTED_PROP, "true");
+-
+-	return true;
+-}
+-
+-int KernelModuleLoader::Try_And_Load_Modules(std::string module_dir, bool vendor_is_mounted) {
+-		LOGINFO("Checking directory: %s\n", module_dir.c_str());
+-		int modules_loaded = 0;
+-		std::string dest_module_dir;
+-		dest_module_dir = "/tmp" + module_dir;
+-		TWFunc::Recursive_Mkdir(dest_module_dir);
+-		Copy_Modules_To_Tmpfs(module_dir);
+-		if (!Write_Module_List(dest_module_dir))
+-			return kernel_modules_requested.size();
+-		if (!vendor_is_mounted && module_dir == "/vendor/lib/modules") {
+-			module_dir = "/lib/modules";
+-		}
+-		LOGINFO("mounting %s on %s\n", dest_module_dir.c_str(), module_dir.c_str());
+-		if (mount(dest_module_dir.c_str(), module_dir.c_str(), "", MS_BIND, NULL) == 0) {
+-			Modprobe m({module_dir}, "modules.load.twrp", false);
+-			m.LoadListedModules(false);
+-			modules_loaded = m.GetModuleCount();
+-			PartitionManager.UnMount_By_Path(module_dir.c_str(), false, MNT_DETACH);
+-			LOGINFO("Modules Loaded: %d\n", modules_loaded);
+-		}
+-		return modules_loaded;
+-}
+-
+-std::vector<string> KernelModuleLoader::Skip_Loaded_Kernel_Modules() {
+-	std::vector<string> kernel_modules = kernel_modules_requested;
+-	std::vector<string> loaded_modules;
+-	std::string kernel_module_file = "/proc/modules";
+-	if (TWFunc::read_file(kernel_module_file, loaded_modules) < 0)
++	pending = Skip_Loaded_Kernel_Modules(requested_modules);
++	if (request_control_fallback &&
++			pending.size() == requested_modules.size())
++		DataManager::SetValue("of_request_switch_control_mode", "1");
++	LOGINFO("Module set complete: requested=%zu loaded_now=%d remaining=%zu (%s)\n",
++		requested_modules.size(), modules_loaded, pending.size(),
++		run_beforemodules ? "early" : "deferred");
++	android::base::SetProperty(state_property, "true");
++	return pending.empty();
++}
++
++int KernelModuleLoader::Try_And_Load_Modules(
++		std::string module_dir,
++		bool vendor_is_mounted,
++		const std::vector<std::string>& requested_modules) {
++	LOGINFO("Checking directory: %s\n", module_dir.c_str());
++	int modules_loaded = 0;
++	std::string dest_module_dir = "/tmp" + module_dir;
++	TWFunc::Recursive_Mkdir(dest_module_dir);
++
++	if (!Copy_Modules_To_Tmpfs(module_dir, requested_modules))
++		return 0;
++	if (!Write_Module_List(dest_module_dir, requested_modules))
++		return requested_modules.size();
++
++	if (!vendor_is_mounted && module_dir == "/vendor/lib/modules")
++		module_dir = "/lib/modules";
++	LOGINFO("mounting %s on %s\n",
++		dest_module_dir.c_str(), module_dir.c_str());
++	if (mount(dest_module_dir.c_str(), module_dir.c_str(), "", MS_BIND, NULL) == 0) {
++		Modprobe m({module_dir}, "modules.load.twrp", false);
++		m.LoadListedModules(false);
++		modules_loaded = m.GetModuleCount();
++		// module_dir is an exact bind-mount target created above, not a TWRP
++		// partition path.  Unmount it directly so PartitionManager cannot resolve
++		// /lib/modules* back to /lib and leave the bind mount behind.
++		if (umount2(module_dir.c_str(), MNT_DETACH) != 0 && errno != EINVAL && errno != ENOENT)
++			LOGERR("Failed to detach module bind mount '%s': %s\n",
++				module_dir.c_str(), strerror(errno));
++		LOGINFO("Modules Loaded: %d\n", modules_loaded);
++	}
++	return modules_loaded;
++}
++
++std::vector<string> KernelModuleLoader::Skip_Loaded_Kernel_Modules(
++		const std::vector<std::string>& requested_modules) {
++	std::vector<string> kernel_modules;
++	std::set<std::string> loaded_modules;
++	std::vector<std::string> module_lines;
++
++	if (TWFunc::read_file("/proc/modules", module_lines) < 0)
+ 		LOGINFO("failed to get loaded kernel modules\n");
+-	LOGINFO("number of modules loaded by init: %zu\n", loaded_modules.size());
+-	if (loaded_modules.size() == 0)
+-		return kernel_modules;
+-	for (auto&& module_line:loaded_modules) {
+-		auto module = TWFunc::Split_String(module_line, " ")[0];
+-		std::string full_module_name = module + ".ko";
+-		auto found = std::find(kernel_modules.begin(), kernel_modules.end(), full_module_name);
+-		if (found != kernel_modules.end()) {
+-			LOGINFO("found module to dedupe: %s\n", (*found).c_str());
+-			kernel_modules.erase(found);
+-		}
++
++	for (const auto& module_line : module_lines) {
++		auto fields = TWFunc::Split_String(module_line, " ");
++		if (!fields.empty())
++			loaded_modules.insert(fields[0]);
++	}
++	for (const auto& requested : requested_modules) {
++		if (loaded_modules.find(Kernel_Module_Name(requested)) ==
++				loaded_modules.end())
++			kernel_modules.push_back(Module_Basename(requested));
++		else
++			LOGINFO("found module to dedupe: %s\n", requested.c_str());
+ 	}
+ 	return kernel_modules;
+ }
+ 
+-bool KernelModuleLoader::Write_Module_List(std::string module_dir) {
+-	DIR* d;
+-	struct dirent* de;
+-	std::vector<std::string> kernel_modules;
+-	d = opendir(module_dir.c_str());
+-	auto deduped_modules = Skip_Loaded_Kernel_Modules();
+-	if (deduped_modules.size() == 0) {
++bool KernelModuleLoader::Write_Module_List(
++		std::string module_dir,
++		const std::vector<std::string>& requested_modules) {
++	auto deduped_modules = Skip_Loaded_Kernel_Modules(requested_modules);
++	if (deduped_modules.empty()) {
+ 		LOGINFO("Requested modules are loaded\n");
+ 		return false;
+ 	}
+-	if (d != nullptr) {
+-		while ((de = readdir(d)) != nullptr) {
+-			std::string kernel_module = de->d_name;
+-			if (de->d_type == DT_REG) {
+-				if (android::base::EndsWith(kernel_module, ".ko")) {
+-					for (auto&& requested:kernel_modules_requested) {
+-						if (kernel_module == requested) {
+-							kernel_modules.push_back(kernel_module);
+-							continue;
+-						}
+-					}
+-					continue;
+-				}
+-			}
++
++	std::vector<std::string> kernel_modules;
++	for (const auto& requested : deduped_modules) {
++		std::string module = Module_Basename(requested);
++		if (TWFunc::Path_Exists(module_dir + "/" + module))
++			kernel_modules.push_back(module);
++	}
++
++	std::string module_file = module_dir + "/modules.load.twrp";
++	// Each load phase owns its module list.  The vector write helper appends,
++	// so truncate the previous phase first or deferred loading will retry the
++	// already-loaded early modules.
++	if (!TWFunc::write_to_file(module_file, std::string()))
++		return false;
++	if (!TWFunc::write_to_file(module_file, kernel_modules))
++		return false;
++	return true;
++}
++bool KernelModuleLoader::Copy_Modules_To_Tmpfs(
++		std::string module_dir,
++		const std::vector<std::string>& requested_modules) {
++	std::string ramdisk_dir = "/tmp" + module_dir;
++	DIR* d = opendir(module_dir.c_str());
++	if (d == nullptr) {
++		LOGINFO("Unable to open module directory: %s. Skipping\n",
++			module_dir.c_str());
++		return false;
++	}
++
++#ifdef TW_LOAD_VENDOR_MODULES_SELECTIVE_COPY
++	auto selected_modules =
++		Build_Dependency_Closure(module_dir, requested_modules);
++#endif
++	int copied_modules = 0;
++	int copied_metadata = 0;
++	struct dirent* de;
++
++	while ((de = readdir(d)) != nullptr) {
++		if (de->d_type != DT_REG)
++			continue;
++
++		std::string filename = de->d_name;
++		bool is_module = android::base::EndsWith(filename, ".ko");
++#ifdef TW_LOAD_VENDOR_MODULES_SELECTIVE_COPY
++		if (is_module &&
++				selected_modules.find(filename) == selected_modules.end())
++			continue;
++#endif
++		std::string src = module_dir + "/" + filename;
++		std::string dest = ramdisk_dir + "/" + filename;
++		if (TWFunc::copy_file(src, dest, 0700, false) != 0) {
++			closedir(d);
++			return false;
+ 		}
+-		std::string module_file = module_dir + "/modules.load.twrp";
+-		TWFunc::write_to_file(module_file, kernel_modules);
+-		closedir(d);
+-	}
++		if (is_module)
++			++copied_modules;
++		else
++			++copied_metadata;
++	}
++	closedir(d);
++
++#ifdef TW_LOAD_VENDOR_MODULES_SELECTIVE_COPY
++	LOGINFO("Selective module copy: %s modules=%d metadata=%d "
++		"requested=%zu closure=%zu\n",
++		module_dir.c_str(), copied_modules, copied_metadata,
++		requested_modules.size(), selected_modules.size());
++#else
++	LOGINFO("Module copy: %s modules=%d metadata=%d\n",
++		module_dir.c_str(), copied_modules, copied_metadata);
++#endif
+ 	return true;
+ }
+-
+-bool KernelModuleLoader::Copy_Modules_To_Tmpfs(std::string module_dir) {
+-	std::string ramdisk_dir = "/tmp" + module_dir;
+-	DIR* d;
+-	struct dirent* de;
+-	d = opendir(module_dir.c_str());
+-	if (d != nullptr) {
+-		while ((de = readdir(d)) != nullptr) {
+-			std::string kernel_module = de->d_name;
+-			if (de->d_type == DT_REG) {
+-				std::string src =  module_dir + "/" + de->d_name;
+-				std::string dest = ramdisk_dir + "/" + de->d_name;
+-				if (TWFunc::copy_file(src, dest, 0700, false) != 0) {
+-					return false;
+-				}
+-			}
+-		}
+-		closedir(d);
+-	} else {
+-		LOGINFO("Unable to open module directory: %s. Skipping\n", module_dir.c_str());
+-		return false;
+-	}
+-	return true;
+-}
+--- a/kernel_module_loader.hpp
++++ b/kernel_module_loader.hpp
+@@ -25,13 +25,22 @@
+ class KernelModuleLoader
+ {
+ public:
+-	static bool Load_Vendor_Modules(); // Load specific maintainer defined kernel modules in TWRP
++	static bool Load_Vendor_Modules(); // Load maintainer-defined boot/PIN-critical modules
++#ifdef TW_LOAD_VENDOR_MODULES_DEFERRED
++	static bool Load_Deferred_Vendor_Modules(); // Load non-critical modules after the interactive GUI is ready
++#endif
+ 
+ private:
+-	static int Try_And_Load_Modules(std::string module_dir, bool vendor_is_mounted); // Use libmodprobe to attempt loading kernel modules
+-	static bool Write_Module_List(std::string module_dir); // Write list of modules to load from TW_LOAD_VENDOR_MODULES
+-	static bool Copy_Modules_To_Tmpfs(std::string module_dir); // Copy modules to ramdisk for loading
+-	static std::vector<string> Skip_Loaded_Kernel_Modules(); // return list of loaded kernel modules already done by init
++	static bool Load_Module_Set(const std::vector<std::string>& requested_modules,
++		const std::string& state_property, bool run_beforemodules, bool request_control_fallback);
++	static int Try_And_Load_Modules(std::string module_dir, bool vendor_is_mounted,
++		const std::vector<std::string>& requested_modules); // Use libmodprobe to attempt loading kernel modules
++	static bool Write_Module_List(std::string module_dir,
++		const std::vector<std::string>& requested_modules); // Write list of requested modules to load
++	static bool Copy_Modules_To_Tmpfs(std::string module_dir,
++		const std::vector<std::string>& requested_modules); // Copy only requested modules, dependency closure, and metadata
++	static std::vector<string> Skip_Loaded_Kernel_Modules(
++		const std::vector<std::string>& requested_modules); // return requested modules not already loaded by init
+ 	static BOOT_MODE Get_Boot_Mode(); // For getting the current boot mode
+ };
+ 
+--- a/minuitwrp/events.cpp
++++ b/minuitwrp/events.cpp
+@@ -64,6 +64,9 @@
+ #define LEDS_HAPTICS_DURATION_FILE	"/sys/class/leds/vibrator/duration"
+ #define LEDS_HAPTICS_ACTIVATE_FILE	"/sys/class/leds/vibrator/activate"
+ 
++#define FS3002_HAPTICS_DURATION_FILE	"/sys/bus/i2c/drivers/fs_haptic/1-0076/duration"
++#define FS3002_HAPTICS_ACTIVATE_FILE	"/sys/bus/i2c/drivers/fs_haptic/1-0076/activate"
++
+ #ifndef SYN_REPORT
+ #define SYN_REPORT          0x00
+ #endif
+@@ -182,11 +185,18 @@
+         write_to_file(VIBRATOR_TIMEOUT_FILE, tout);
+     }
+ #else
+-    if (std::ifstream(LEDS_HAPTICS_ACTIVATE_FILE).good()) {
++    // Dash / MT6991 uses the FS3002 sysfs haptic interface. This path is
++    // present after fs3002_haptic.ko is loaded and was verified live in
++    // recovery. Prefer it before generic LED/timed_output fallbacks.
++    if (std::ifstream(FS3002_HAPTICS_ACTIVATE_FILE).good()) {
++        write_to_file(FS3002_HAPTICS_DURATION_FILE, tout);
++        write_to_file(FS3002_HAPTICS_ACTIVATE_FILE, "1");
++    } else if (std::ifstream(LEDS_HAPTICS_ACTIVATE_FILE).good()) {
+         write_to_file(LEDS_HAPTICS_DURATION_FILE, tout);
+         write_to_file(LEDS_HAPTICS_ACTIVATE_FILE, "1");
+-    } else
++    } else {
+         write_to_file(VIBRATOR_TIMEOUT_FILE, tout);
++    }
+ #endif
+     return 0;
+ }
+--- a/mtp/ffs/MtpStorage.cpp
++++ b/mtp/ffs/MtpStorage.cpp
+@@ -32,7 +32,7 @@
+ #include <iterator>
+ #include <sys/inotify.h>
+ 
+-#define WATCH_FLAGS ( IN_CREATE | IN_DELETE | IN_MOVE | IN_MODIFY )
++#define WATCH_FLAGS ( IN_CREATE | IN_DELETE | IN_MOVE | IN_MODIFY | IN_CLOSE_WRITE )
+ 
+ MtpStorage::MtpStorage(MtpStorageID id, const char* filePath,
+ 		const char* description, bool removable, uint64_t maxFileSize, MtpServer* refserver)
+@@ -484,6 +484,16 @@
+ 				} else {
+ 						MTPE("inotify_t modified item not found\n");
+ 				}
++		} else if (event->mask & IN_CLOSE_WRITE) {
++				MTPD("inotify_t item %s closed after write.\n", event->name);
++				if (node != NULL && !(event->mask & IN_ISDIR)) {
++						struct stat st;
++						if (lstat(getNodePath(node).c_str(), &st) == 0) {
++								uint64_t final_size = (uint64_t)st.st_size;
++								node->updateProperty(MTP_PROPERTY_OBJECT_SIZE, final_size, "", MTP_TYPE_UINT64);
++								mServer->sendObjectInfoChanged(node->Mtpid());
++						}
++				}
+ 		} else if (event->mask & IN_DELETE_SELF || event->mask & IN_MOVE_SELF) {
+ 				// TODO: is this always already handled by IN_DELETE for the parent dir?
+ 		}
+--- a/partition.cpp
++++ b/partition.cpp
+@@ -3240,7 +3240,7 @@
+ 	return true;
+ }
+ 
+-bool TWPartition::Update_Size(bool Display_Error) {
++bool TWPartition::Update_Size(bool Display_Error, bool Skip_Data_Media_Backup_Size) {
+ 	bool ret = false, Was_Already_Mounted = false, ro = false;
+ 
+ 	Find_Actual_Block_Device();
+@@ -3279,11 +3279,19 @@
+ 
+ 	if (Has_Data_Media) {
+ 		if (Mount(Display_Error)) {
+-			Used = backup_exclusions.Get_Folder_Size(Mount_Point);
+-			Backup_Size = Used;
+-			int bak = (int)(Used / 1048576LLU);
+-			int fre = (int)(Free / 1048576LLU);
+-			LOGINFO("Data backup size is %iMB, free: %iMB.\n", bak, fre);
++			if (Skip_Data_Media_Backup_Size) {
++				// Pre-PIN FBE boot only needs block/free-space information. Walking all
++				// of /data here is expensive and incomplete while CE storage is locked.
++				// Post_Decrypt() performs a full Update_System_Details() after CE unlock.
++				Backup_Size = 0;
++				LOGINFO("Skipping pre-decrypt recursive data backup-size scan.\n");
++			} else {
++				Used = backup_exclusions.Get_Folder_Size(Mount_Point);
++				Backup_Size = Used;
++				int bak = (int)(Used / 1048576LLU);
++				int fre = (int)(Free / 1048576LLU);
++				LOGINFO("Data backup size is %iMB, free: %iMB.\n", bak, fre);
++			}
+ 		} else {
+ 			if (!Was_Already_Mounted)
+ 				UnMount(false);
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -136,6 +136,74 @@
+ std::vector<users_struct> Users_List;
+ 
+ std::string additional_fstab = "/etc/additional.fstab";
++std::string crypto_fstab = "/etc/crypto.fstab";
++static std::string runtime_crypto_key_dir;
++
++static void Dash_Set_Fbe_Properties(const std::string& options,
++                                    const char* contents_prop,
++                                    const char* filenames_prop) {
++	size_t colon = options.find(':');
++	if (colon == std::string::npos) {
++		property_set(contents_prop, options.c_str());
++		property_set(filenames_prop, "");
++		return;
++	}
++	property_set(contents_prop, options.substr(0, colon).c_str());
++	property_set(filenames_prop, options.substr(colon + 1).c_str());
++}
++
++static bool Dash_Cache_Runtime_Crypto_Fstab() {
++	std::vector<std::string> candidates;
++	std::string discovered;
++	if (TWFunc::Find_Fstab(discovered))
++		candidates.push_back(discovered);
++
++	std::string platform = android::base::GetProperty("ro.board.platform", "");
++	if (platform.empty())
++		platform = android::base::GetProperty("ro.boot.hardware", "");
++	if (!platform.empty()) {
++		candidates.push_back("/vendor/etc/fstab." + platform);
++		candidates.push_back("/odm/etc/fstab." + platform);
++		candidates.push_back("/system/etc/fstab." + platform);
++		candidates.push_back("/first_stage_ramdisk/system/etc/fstab." + platform);
++		candidates.push_back("/first_stage_ramdisk/fstab." + platform);
++		candidates.push_back("/fstab." + platform);
++	}
++
++	for (const auto& candidate : candidates) {
++		if (candidate.empty() || !TWFunc::Path_Exists(candidate))
++			continue;
++
++		Fstab fstab;
++		if (!android::fs_mgr::ReadFstabFromFile(candidate, &fstab))
++			continue;
++		const FstabEntry* data_rec = android::fs_mgr::GetEntryForMountPoint(&fstab, "/data");
++		if (!data_rec || !data_rec->fs_mgr_flags.file_encryption ||
++		    data_rec->encryption_options.empty() || data_rec->metadata_key_dir.empty()) {
++			LOGINFO("DASH: ignoring runtime fstab '%s': no complete FBE /data entry\n",
++				candidate.c_str());
++			continue;
++		}
++
++		if (TWFunc::copy_file(candidate, crypto_fstab, 0600, false) != 0)
++			continue;
++
++		runtime_crypto_key_dir = data_rec->metadata_key_dir;
++		Dash_Set_Fbe_Properties(data_rec->encryption_options, "fbe.contents", "fbe.filenames");
++		if (!data_rec->metadata_encryption_options.empty())
++			Dash_Set_Fbe_Properties(data_rec->metadata_encryption_options,
++				"metadata.contents", "metadata.filenames");
++
++		LOGINFO("DASH: cached runtime crypto fstab '%s' as '%s' "
++			"(FBE='%s', keydir='%s')\n", candidate.c_str(), crypto_fstab.c_str(),
++			data_rec->encryption_options.c_str(), runtime_crypto_key_dir.c_str());
++		return true;
++	}
++
++	runtime_crypto_key_dir.clear();
++	unlink(crypto_fstab.c_str());
++	return false;
++}
+ 
+ TWPartitionManager::TWPartitionManager(void) {
+ 	mtp_was_enabled = false;
+@@ -531,6 +599,16 @@
+ 	}
+ 	LOGINFO("Done processing fstab files\n");
+ #else
++		// Dash: keep the fast single-pass partition model, but cache the ROM fstab
++		// for vold metadata/FBE discovery.  This does not re-parse or replace any
++		// TWRP partitions; it only lets the crypto layer follow the installed ROM's
++		// /data encryption semantics (HyperOS or AOSP/Lineage).
++		if (Dash_Cache_Runtime_Crypto_Fstab()) {
++			property_set("fstab.crypto", "1");
++		} else {
++			LOGINFO("DASH: runtime crypto fstab unavailable; using recovery fstab semantics\n");
++			property_set("fstab.crypto", "0");
++		}
+ 		LOGINFO("Skipping Additional Fstab Processing\n");
+ 		property_set("fstab.additional", "0");
+ 	}
+@@ -698,15 +776,26 @@
+ 	TWPartition* Decrypt_Data = Find_Partition_By_Path("/data");
+ 	if (Decrypt_Data && Decrypt_Data->Is_Encrypted && !Decrypt_Data->Is_Decrypted) {
+ 		Set_Crypto_State();
++		if (!runtime_crypto_key_dir.empty() &&
++		    Decrypt_Data->Key_Directory != runtime_crypto_key_dir) {
++			LOGINFO("DASH: adapting metadata key directory '%s' -> '%s'\n",
++				Decrypt_Data->Key_Directory.c_str(), runtime_crypto_key_dir.c_str());
++			Decrypt_Data->Key_Directory = runtime_crypto_key_dir;
++		}
+ 		TWPartition* Key_Directory_Partition = Find_Partition_By_Path(Decrypt_Data->Key_Directory);
+ 		if (Key_Directory_Partition != nullptr)
+ 			if (!Key_Directory_Partition->Is_Mounted())
+ 				Mount_By_Path(Decrypt_Data->Key_Directory, false);
+ 		if (!Decrypt_Data->Key_Directory.empty()) {
+ 			Set_Crypto_Type("file");
++			// A keydirectory + fileencryption data entry is FBE regardless of whether
++			// metadata setup succeeds.  Mark it before attempting metadata decrypt so
++			// a failure cannot mis-route the credential UI into legacy FDE.
++			Decrypt_Data->Is_FBE = true;
++			DataManager::SetValue(TW_IS_FBE, 1);
+ #ifdef TW_INCLUDE_FBE_METADATA_DECRYPT
+ #ifdef USE_FSCRYPT
+-			if (android::vold::fscrypt_mount_metadata_encrypted(Decrypt_Data->Actual_Block_Device, Decrypt_Data->Mount_Point, false, false, Decrypt_Data->Current_File_System, "", TWFunc::Path_Exists(additional_fstab) ? additional_fstab : "")) {
++			if (android::vold::fscrypt_mount_metadata_encrypted(Decrypt_Data->Actual_Block_Device, Decrypt_Data->Mount_Point, false, false, Decrypt_Data->Current_File_System, "", TWFunc::Path_Exists(crypto_fstab) ? crypto_fstab : "")) {
+ 				std::string crypto_blkdev = android::base::GetProperty("ro.crypto.fs_crypto_blkdev", "error");
+ 				Decrypt_Data->Decrypted_Block_Device = crypto_blkdev;
+ 				LOGINFO("Successfully decrypted metadata encrypted data partition with new block device: '%s'\n", crypto_blkdev.c_str());
+@@ -740,7 +829,7 @@
+ 				}
+ 			}
+ 		} else {
+-			LOGINFO("FBE setup failed. Trying FDE...\n");
++			LOGINFO("FBE setup unavailable; refusing legacy FDE fallback on file-encrypted data\n");
+ 			/*
+ 			Set_Crypto_State();
+ 			Set_Crypto_Type("block");
+@@ -2641,7 +2730,7 @@
+ 	std::vector<TWPartition*>::iterator iter;
+ 
+ 	for (iter = Partitions.begin(); iter != Partitions.end(); iter++) {
+-		if ((*iter)->Is_Storage)
++		if ((*iter)->Is_Storage && (*iter)->Is_Present)
+ 			(*iter)->Mount(false);
+ 	}
+ }
+@@ -5069,44 +5158,49 @@
+ }
+ 
+ void TWPartitionManager::Check_UsbOtg_Status() {
+-	static bool mtp_was_enabled;
+-	static bool usbotg_mounted = false;
+-	static string usbotg_prim = "";
+-	static string usbotg_alt = "";
+-	static TWPartition* usbotg = Find_Partition_By_Path("usb_otg");
+-
+-	if (usbotg && !usbotg->Primary_Block_Device.empty()) {
+-		usbotg_prim = usbotg->Primary_Block_Device;
+-		usbotg_alt = usbotg->Alternate_Block_Device;
+-	} else return;
+-
+-	if (TWFunc::Path_Exists(usbotg_prim) || (!usbotg_alt.empty() && TWFunc::Path_Exists(usbotg_alt))) {
+-		// Auto-mount only once when usb_otg was connected
+-		if (!usbotg_mounted) goto mount;
+-	} else if (usbotg_mounted) {
+-		// Is seems usb_otg was disconnected, so unmount it
+-		goto unmount;
+-	}
+-	return;
+-
+-mount:
+-	mtp_was_enabled = TWFunc::Toggle_MTP(false);
+-	usbotg->Mount(true);
+-	usbotg_mounted = true;
+-	if (PageManager::GetCurrentPage() == "filemanagerlist" && DataManager::GetStrValue("tw_file_location1") == "/usb_otg")
+-		gui_changePage("filemanagerlist");
+-	return;
+-
+-unmount:
+-	usbotg->UnMount(false);
+-	usbotg->Is_Present = false;
+-	usbotg->Size = 0;
+-	usbotg->Used = 0;
+-	usbotg->Free = 0;
+-	usbotg_mounted = false;
+-	if (PageManager::GetCurrentPage() == "filemanagerlist" && DataManager::GetStrValue("tw_file_location1") == "/usb_otg")
+-		gui_changePage("filemanagerlist");
+-	TWFunc::Toggle_MTP(mtp_was_enabled);
++	static bool mtp_was_enabled = false;
++	static bool usb_host_active = false;
++
++	// Native /usb_otg devices and Dash dynamic /autoN USB entries share one
++	// host-role lifecycle.  Presence of any real USB/XHCI-backed storage turns
++	// MTP off once; removal of the last one restores the previous MTP state.
++	bool usb_present = false;
++	for (auto* part : Partitions) {
++		if (!part->Is_Storage || !part->Removable || !part->Is_Present)
++			continue;
++
++		TWPartition* origin = part;
++		if (part->Is_SubPartition && !part->SubPartition_Of.empty()) {
++			TWPartition* parent = Find_Partition_By_Path(part->SubPartition_Of);
++			if (parent)
++				origin = parent;
++		}
++
++		if (part->Mount_Point == "/usb_otg" ||
++		    origin->Sysfs_Entry.find("usb") != string::npos ||
++		    origin->Sysfs_Entry.find("xhci") != string::npos) {
++			usb_present = true;
++			break;
++		}
++	}
++
++	if (usb_present && !usb_host_active) {
++		mtp_was_enabled = TWFunc::Toggle_MTP(false);
++		usb_host_active = true;
++		LOGINFO("USB host storage connected; MTP suspended for OTG lifecycle\n");
++		return;
++	}
++
++	if (!usb_present && usb_host_active) {
++		usb_host_active = false;
++		TWFunc::Toggle_MTP(mtp_was_enabled);
++		LOGINFO("USB host storage disconnected; restored previous MTP state\n");
++
++		const std::string location = DataManager::GetStrValue("tw_file_location1");
++		if (PageManager::GetCurrentPage() == "filemanagerlist" &&
++		    (location == "/usb_otg" || location.compare(0, 5, "/auto") == 0))
++			gui_changePage("filemanagerlist");
++	}
+ }
+ 
+ std::pair<string, string> TWPartitionManager::Get_Partition_Checksums(TWPartition* twrpPart) {
+--- a/partitions.hpp
++++ b/partitions.hpp
+@@ -164,7 +164,7 @@
+ 	bool Decrypt(string Password);                                            // Decrypts the partition, return 0 for failure and -1 for success
+ 	bool Wipe_Encryption();                                                   // Ignores wipe commands for /data/media devices and formats the original block device
+ 	void Check_FS_Type();                                                     // Checks the fs type using blkid, does not do anything on MTD / yaffs2 because this crashes on some devices
+-	bool Update_Size(bool Display_Error);                                     // Updates size information
++	bool Update_Size(bool Display_Error, bool Skip_Data_Media_Backup_Size = false); // Updates size information
+ 	void Recreate_Media_Folder();                                             // Recreates the /data/media folder
+ 
+ 	bool Flash_Image(PartitionSettings *part_settings);                       // Flashes an image to the partition
+@@ -388,7 +388,7 @@
+ 	int Wipe_Media_From_Data();                                               // Removes and recreates the media folder on /data/media devices
+ 	int Repair_By_Path(string Path, bool Display_Error);                      // Repairs a partition based on path
+ 	int Resize_By_Path(string Path, bool Display_Error);                      // Resizes a partition based on path
+-	void Update_System_Details();                                             // Updates fstab, file systems, sizes, etc.
++	void Update_System_Details(bool Skip_Data_Media_Backup_Size = false);      // Updates fstab, file systems, sizes, etc.
+ 	void Update_System_Details_OTA_Survival();                                // Updates fstab, file systems, sizes, etc.
+ 	int Decrypt_Device(string Password, int user_id = 0);                     // Attempt to decrypt any encrypted partitions
+ 	void Parse_Users();                                                       // Parse FBE users
+--- a/twrpApex.cpp
++++ b/twrpApex.cpp
+@@ -148,11 +148,17 @@
+ 		return false;
+ 	}
+ 
++	off_t apex_size = lseek(fd, 0, SEEK_END);
++	if (apex_size < 0) {
++		LOGERR("Unable to determine apex payload size for %s: %s\n", fileToMount.c_str(), strerror(errno));
++		close(fd);
++		close(loop_fd);
++		return false;
++	}
+ 	close(fd);
+ 
+ 	memset(&info, 0, sizeof(struct loop_info64));
+ 	strlcpy((char*)info.lo_crypt_name, "twrpApex", LO_NAME_SIZE);
+-	off_t apex_size = lseek(fd, 0, SEEK_END);
+ 	info.lo_sizelimit = apex_size;
+ 	if (ioctl(loop_fd, LOOP_SET_STATUS64, &info)) {
+ 		LOGERR("failed to mount loop: %s: %s\n", fileToMount.c_str(), strerror(errno));
+--- a/twrpRepacker.cpp
++++ b/twrpRepacker.cpp
+@@ -20,6 +20,11 @@
+ */
+ 
+ #include <string>
++#include <cstdint>
++#include <fcntl.h>
++#include <linux/fs.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
+ 
+ #include "data.hpp"
+ #include "partitions.hpp"
+@@ -334,36 +339,65 @@
+ 	#endif
+ 
+ 	if (!slot.empty() && PartitionManager.Find_Partition_By_Path(dest_partition)) {
+-		std::string root, src, dest;
++		std::string root, src, inactive;
+ 		root = "/dev/block/bootdevice/by-name";
+ 		if (!TWFunc::Path_Exists(root))
+-			root = "/dev/block/by-name/";
+-		 root += dest_partition;
++			root = "/dev/block/by-name";
++		root += dest_partition;
+ 		if (slot == "_a" || slot == "a") {
+ 			src = root + "_a";
+-			dest= root + "_b";
+-		}
+-		else {
++			inactive = root + "_b";
++		} else {
+ 			src = root + "_b";
+-			dest= root + "_a";
+-		}
++			inactive = root + "_a";
++		}
++
+ 		PartitionManager.Unlock_Block_Partitions();
+-
+-		// only copy the relevant active slot to the inactive slot, on the basis that the recovery currently running
+-		// in the active slot can simply be copied over to the inactive slot, so that both have the same recovery image
+-		std::string command = "dd bs=1048576 if=" + src + " of=" + dest;
++		const std::string temp_image = "/tmp/current-orangefox.img";
++		auto cleanup_temp = [&temp_image]() {
++			unlink(temp_image.c_str());
++		};
++		cleanup_temp();
++
++		uint64_t expected_size = 0;
++		int block_fd = open(src.c_str(), O_RDONLY | O_CLOEXEC);
++		if (block_fd < 0 || ioctl(block_fd, BLKGETSIZE64, &expected_size) != 0 || expected_size == 0) {
++			LOGERR("Unable to determine current %s block size for '%s'\n",
++				dest_partition.c_str(), src.c_str());
++			if (block_fd >= 0)
++				close(block_fd);
++			cleanup_temp();
++			return false;
++		}
++		close(block_fd);
++
++		// Snapshot the currently running slot first. Never dd a block device onto
++		// itself: the snapshot is then written back to the active slot and copied
++		// to the inactive slot, making both vendor_boot images identical by design.
++		std::string command = "dd bs=1048576 if=" + src + " of=" + temp_image;
+ 		LOGINFO("Command=%s\n", command.c_str());
+-
+-		if (TWFunc::Exec_Cmd(command) != 0) {
+-			LOGERR("Failed to flash the %s image\n\n", dest_partition.c_str());
+-			return false;
+-		}
+-		else {
+-			gui_print("Finished flashing the %s image\n\n", dest_partition.c_str());
+-			return true;
+-		}
+-		// if we reach here, something is awry - bale out
+-		return false;
++		if (TWFunc::Exec_Cmd(command) != 0 || TWFunc::Get_File_Size(temp_image) != expected_size) {
++			LOGERR("Failed to create a complete current %s snapshot (expected %llu bytes)\n\n",
++				dest_partition.c_str(), static_cast<unsigned long long>(expected_size));
++			cleanup_temp();
++			return false;
++		}
++
++		for (const auto& target : {src, inactive}) {
++			command = "dd bs=1048576 if=" + temp_image + " of=" + target;
++			LOGINFO("Command=%s\n", command.c_str());
++			if (TWFunc::Exec_Cmd(command) != 0) {
++				LOGERR("Failed to flash current OrangeFox to '%s'\n", target.c_str());
++				sync();
++				cleanup_temp();
++				return false;
++			}
++		}
++
++		sync();
++		cleanup_temp();
++		gui_print("Finished flashing the current %s image to both slots\n\n", dest_partition.c_str());
++		return true;
+ 	}
+ #endif
+ 

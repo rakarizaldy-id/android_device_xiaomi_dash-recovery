@@ -1,0 +1,43 @@
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -2927,14 +2927,34 @@
+     {
+       for (iter = Partitions.begin(); iter != Partitions.end(); iter++)
+ 	{
+-	  if ((*iter)->Wipe_Available_in_GUI && !(*iter)->Is_SubPartition)
++	  TWPartition* option_part = *iter;
++	  if (!option_part->Wipe_Available_in_GUI)
++	    continue;
++
++	  bool show_part_option = !option_part->Is_SubPartition;
++	  if (option_part->Removable && option_part->Is_Storage)
+ 	    {
+-	      struct PartitionList part;
+-	      part.Display_Name = (*iter)->Display_Name;
+-	      part.Mount_Point = (*iter)->Mount_Point;
+-	      part.selected = 0;
+-	      Partition_List->push_back(part);
++	      // Do not expose empty dynamic USB/XHCI placeholders in the
++	      // partition repair/change-filesystem selector.
++	      show_part_option = option_part->Is_Present && !option_part->Has_SubPartition;
++	      if (option_part->Is_SubPartition)
++	        show_part_option = option_part->Is_Present;
+ 	    }
++
++	  if (!show_part_option)
++	    continue;
++
++	  struct PartitionList part;
++	  part.Display_Name = option_part->Display_Name;
++	  if (option_part->Removable && option_part->Is_Storage)
++	    {
++	      part.Display_Name = gui_parse_text("{@usb_storage}");
++	      if (option_part->Storage_Name.compare(0, 8, "Storage ") == 0)
++	        part.Display_Name += option_part->Storage_Name.substr(7);
++	    }
++	  part.Mount_Point = option_part->Mount_Point;
++	  part.selected = 0;
++	  Partition_List->push_back(part);
+ 	}
+ 
+     }

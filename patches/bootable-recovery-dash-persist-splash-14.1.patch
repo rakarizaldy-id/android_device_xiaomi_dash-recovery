@@ -1,0 +1,210 @@
+--- a/data.cpp
++++ b/data.cpp
+@@ -940,7 +940,7 @@
+     mPersist.SetValue(FOX_DISABLE_OTA_AUTO_REBOOT, "0");
+ #endif
+ 
+-#ifdef OF_NO_SPLASH_CHANGE
++#if defined(OF_NO_SPLASH_CHANGE) && !defined(FOX_DASH_PERSIST_SPLASH)
+     mConst.SetValue("no_splash_change", "1");
+ #else
+     mConst.SetValue("no_splash_change", "0");
+--- a/gui/action.cpp
++++ b/gui/action.cpp
+@@ -25,6 +25,7 @@
+ #include <string.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
++#include <sys/statvfs.h>
+ #include <sys/time.h>
+ #include <sys/mman.h>
+ #include <sys/types.h>
+@@ -2701,7 +2702,20 @@
+     }
+   else
+     {
++#ifdef FOX_DASH_PERSIST_SPLASH
++      const std::string stage_root = "/tmp/orangefox/ramdisk";
++      const std::string stage = stage_root + "/twres";
++      if (TWFunc::Path_Exists(stage_root))
++        TWFunc::removeDir(stage_root, false);
++      if (!TWFunc::Create_Dir_Recursive(stage + "/images/Splash", 0755, 0, 0)) {
++        LOGERR("DASH splash: unable to prepare persist-backed staging\n");
++        operation_end(1);
++        return 1;
++      }
++      LOGINFO("DASH splash: prepared persist-backed staging at %s\n", stage.c_str());
++#else
+       TWFunc::Unpack_Image("/recovery");
++#endif
+     }
+   operation_end(0);
+   return 0;
+@@ -2710,6 +2724,7 @@
+ int GUIAction::wlfx(std::string arg __unused)
+ {
+   operation_start("WLFX");
++  int op_status = 0;
+   if (simulate)
+     {
+       simulate_progress_bar();
+@@ -2717,10 +2732,64 @@
+   else
+     {
+       DataManager::Flush();
+-      TWFunc::Repack_Image("/recovery");
+-    }
+-  operation_end(0);
+-  return 0;
++#ifdef FOX_DASH_PERSIST_SPLASH
++      const std::string stage = "/tmp/orangefox/ramdisk/twres";
++      const std::string persist_splash = Fox_Settings_Path + "/.splash";
++      std::string splash_xml;
++      if (TWFunc::read_file(stage + "/splash.xml", splash_xml) == 0) {
++        if (splash_xml.find("SED Splash") == std::string::npos) {
++          if (TWFunc::Path_Exists(persist_splash) && TWFunc::removeDir(persist_splash, false) != 0) {
++            LOGERR("DASH splash: failed to remove persisted override\n");
++            op_status = 1;
++          } else {
++            sync();
++            LOGINFO("DASH splash: reverted to built-in splash; removed persisted override\n");
++          }
++        } else if (!TWFunc::Create_Dir_Recursive(persist_splash, 0755, AID_MEDIA_RW, AID_MEDIA_RW)) {
++          LOGERR("DASH splash: failed to create %s\n", persist_splash.c_str());
++          op_status = 1;
++        } else {
++          const std::string stage_png = stage + "/images/Splash/user.png";
++          constexpr unsigned long long kDashSplashMaxBytes = 12ULL * 1024ULL * 1024ULL;
++          constexpr unsigned long long kDashPersistReserveBytes = 4ULL * 1024ULL * 1024ULL;
++          const unsigned long long png_size = TWFunc::Get_File_Size(stage_png);
++          struct statvfs persist_fs {};
++          unsigned long long persist_free = 0;
++          if (png_size > kDashSplashMaxBytes) {
++            LOGERR("DASH splash: user.png too large (%llu bytes; max=%llu)\n", png_size, kDashSplashMaxBytes);
++            op_status = 1;
++          } else if (statvfs(Fox_Settings_Path.c_str(), &persist_fs) == 0 &&
++                     (persist_free = static_cast<unsigned long long>(persist_fs.f_bavail) * persist_fs.f_frsize) <
++                       png_size + kDashPersistReserveBytes) {
++            LOGERR("DASH splash: refusing persist write; free=%llu need=%llu reserve=%llu\n",
++                   persist_free, png_size, kDashPersistReserveBytes);
++            op_status = 1;
++          } else {
++            int xml_res = TWFunc::copy_file(stage + "/splash.xml", persist_splash + "/splash.xml", 0644, false);
++            int png_res = TWFunc::copy_file(stage_png, persist_splash + "/user.png", 0644, false);
++            if (xml_res == 0 && png_res == 0) {
++              TWFunc::set_media_rw_permissions(persist_splash);
++              TWFunc::set_media_rw_permissions(persist_splash + "/splash.xml");
++              TWFunc::set_media_rw_permissions(persist_splash + "/user.png");
++              sync();
++              LOGINFO("DASH splash: persisted override under %s\n", persist_splash.c_str());
++            } else {
++              LOGERR("DASH splash: failed to persist generated splash (xml=%d png=%d)\n", xml_res, png_res);
++              op_status = 1;
++            }
++          }
++        }
++      } else {
++        LOGERR("DASH splash: generated splash.xml missing; refusing false-success persistence\n");
++        op_status = 1;
++      }
++#else
++      if (!TWFunc::Repack_Image("/recovery"))
++        op_status = 1;
++#endif
++    }
++  operation_end(op_status);
++  return op_status;
+ }
+ 
+ int GUIAction::adb(std::string arg)
+--- a/gui/gui.cpp
++++ b/gui/gui.cpp
+@@ -970,6 +970,27 @@
+         blankTimer.resetTimerAndUnblank();
+ #endif
+ 
++#ifdef FOX_DASH_PERSIST_SPLASH
++	const std::string dash_splash_dir = Fox_Settings_Path + "/.splash";
++	const std::string dash_splash_xml = dash_splash_dir + "/splash.xml";
++	const std::string dash_splash_png = dash_splash_dir + "/user.png";
++	if (PartitionManager.Mount_Settings_Storage(false) && TWFunc::Path_Exists(dash_splash_xml)) {
++		constexpr unsigned long kDashSplashMaxBytes = 12UL * 1024UL * 1024UL;
++		if (TWFunc::Path_Exists(dash_splash_png) && TWFunc::Get_File_Size(dash_splash_png) > kDashSplashMaxBytes) {
++			LOGERR("DASH splash: persisted user.png exceeds safety limit; ignoring override\n");
++		} else {
++			int xml_res = TWFunc::copy_file(dash_splash_xml, TWRES "splash.xml", 0644, false);
++			int png_res = 0;
++			if (TWFunc::Path_Exists(dash_splash_png))
++				png_res = TWFunc::copy_file(dash_splash_png, TWRES "images/Splash/user.png", 0644, false);
++			if (xml_res == 0 && png_res == 0)
++				LOGINFO("DASH splash: restored persisted override from %s\n", dash_splash_dir.c_str());
++			else
++				LOGERR("DASH splash: persisted override restore failed (xml=%d png=%d)\n", xml_res, png_res);
++		}
++	}
++#endif
++
+ 	// load and show splash screen
+ 	if (PageManager::LoadPackage("splash", TWRES "splash.xml", "splash")) {
+ 		LOGERR("Failed to load splash screen XML.\n");
+--- a/orangefox.mk
++++ b/orangefox.mk
+@@ -474,6 +474,10 @@
+     LOCAL_CFLAGS += -DOF_NO_SPLASH_CHANGE='"1"'
+ endif
+ 
++ifeq ($(FOX_DASH_PERSIST_SPLASH),1)
++    LOCAL_CFLAGS += -DFOX_DASH_PERSIST_SPLASH=1
++endif
++
+ ifeq ($(FOX_DELETE_MAGISK_ADDON),1)
+     LOCAL_CFLAGS += -DFOX_DELETE_MAGISK_ADDON='"1"'
+ endif
+--- a/orangefox_defaults.go
++++ b/orangefox_defaults.go
+@@ -45,6 +45,10 @@
+ 		foxflags = append(foxflags, "-DFOX_DASH_RGB_LED=1")
+ 	}
+ 
++	if ctx.AConfig().Getenv("FOX_DASH_PERSIST_SPLASH") == "1" {
++		foxflags = append(foxflags, "-DFOX_DASH_PERSIST_SPLASH=1")
++	}
++
+ 	if ctx.AConfig().Getenv("FOX_SETTINGS_ROOT_DIRECTORY") != "" {
+ 		foxflags = append(foxflags, "-DFOX_SETTINGS_ROOT_DIRECTORY="+"\""+ctx.AConfig().Getenv("FOX_SETTINGS_ROOT_DIRECTORY")+"\"")
+ 	}
+--- a/gui/theme/portrait_hdpi/pages/customization.xml
++++ b/gui/theme/portrait_hdpi/pages/customization.xml
+@@ -1862,6 +1862,7 @@
+ 				<action function="set">spl_bg_user=1</action>
+ 				<action function="set">spl_bg_on=1</action>
+ 				<action function="set">spl_bg_color=#00000000</action>
++				<action function="set">spl_logo_type=0</action>
+ 				<action function="cmd">
+ 						cp "%tw_splash_png_path%/%tw_splash_png_name%" "/twres/images/Splash/user.png";
+ 				</action>
+@@ -2051,8 +2052,8 @@
+ 							cat "/twres/themes/sed/splash_orig.xml" > /tmp/orangefox/ramdisk/twres/splash.xml;
+ 						fi;
+ 						cat "/tmp/orangefox/ramdisk/twres/splash.xml" > /twres/splash.xml;
+-						twrp xset spl_parsed=0;
+ 				</action>
++				<action function="set">spl_parsed=0</action>
+ 				<action function="wlfx"/>
+ 				<action function="overlay"/>
+ 				<action function="page">ext_custom</action>
+@@ -2074,11 +2075,13 @@
+ 
+ 			<action>
+ 				<condition var1="spl_parsed" op="!=" var2="1"/>
+-				<action function="set">spl_logo_type=o</action>
++				<action function="set">spl_logo_type=0</action>
+ 				<action function="set">spl_bg_color=#00000000</action>
+ 				<action function="set">spl_bg_user=0</action>
+ 				<action function="set">spl_bg_on=0</action>
+ 				<action function="set">spl_ofr=0</action>
++				<action function="set">tw_splash_png_path=/twres/images/Splash</action>
++				<action function="set">tw_splash_png_name=user.png</action>
+ 				<action function="ftls">
+ 					splash=/twres/splash.xml;
+ 					spl_logo_string=`cat $splash | grep 'image name="splash_logo"'`;

@@ -1,0 +1,11 @@
+--- a/OrangeFox_vendor.sh
++++ b/OrangeFox_vendor.sh
+@@ -1131,7 +1131,7 @@
+ # vendor_boot target - do we have a reference vendor_boot image, whose ramdisks we will use, only replacing the recovery ramdisk?
+ process_reference_vendor_boot_image() {
+ 	[ "$IS_VENDOR_BOOT_RECOVERY" != "1" ] && return; # check for vendor_boot
+-	local image=$1;
++	local image="$(readlink -f "$1")";
+ 	[ -z "$FOX_REFERENCE_VENDOR_BOOT_IMAGE" -o -z "$image" ] && return;
+ 
+ 	if [ ! -f "$FOX_REFERENCE_VENDOR_BOOT_IMAGE" -o ! -f "$image" ]; then

@@ -1,0 +1,33 @@
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -3002,6 +3002,7 @@
+     else if (ListType == "usb_storage")
+     {
+       char free_space[255];
++      size_t dash_usb_visible = 0;
+       for (iter = Partitions.begin(); iter != Partitions.end(); iter++)
+ 	{
+ 	  TWPartition* part_src = *iter;
+@@ -3036,6 +3037,8 @@
+ 	  part.Mount_Point = part_src->Storage_Path;
+ 	  part.selected = 0;
+ 	  Partition_List->push_back(part);
++	  if (++dash_usb_visible >= 2)
++	    break;
+ 	}
+     }
+   else if (ListType == "backup")
+--- a/gui/partitionlist.cpp
++++ b/gui/partitionlist.cpp
+@@ -149,6 +149,11 @@
+ 		SetVisibleListLocation(0);
+ 		updateList = false;
+ 		mUpdate = 1;
++		// Dash USB quick access: with one usable volume the picker is redundant.
++		// NotifySelect updates the existing XML variable, whose modified-action
++		// returns immediately to File Manager / Select Path.
++		if (ListType == "usb_storage" && mList.size() == 1 && !mVariable.empty())
++			NotifySelect(0);
+ 		if (ListType == "backup" || ListType == "flashimg")
+ 			MatchList();
+ 	}

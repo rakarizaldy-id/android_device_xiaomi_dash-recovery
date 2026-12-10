@@ -1,0 +1,170 @@
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -4016,6 +4016,21 @@
+ 			if (device == uevent_data.sysfs_path.substr(0, device.size())) {
+ 				// Found a match
+ 				if (uevent_data.action == "add") {
++					// Dash uses the native OrangeFox /usb_otg object, but the block uevent
++					// identifies the whole USB disk (sdd/sde/...). Keep the disk as the
++					// alternate source and let Check_UsbOtg_Status() resolve one usable
++					// filesystem partition without creating /autoN or child storage objects.
++					if ((*iter)->Mount_Point == "/usb_otg") {
++						(*iter)->Primary_Block_Device.clear();
++						(*iter)->Actual_Block_Device.clear();
++						(*iter)->Alternate_Block_Device = "/dev/block/" + uevent_data.block_device;
++						(*iter)->Current_File_System = (*iter)->Fstab_File_System;
++						(*iter)->Is_Present = false;
++						LOGINFO("DASH USB OTG: host disk '%s' matched '%s'\n",
++							(*iter)->Alternate_Block_Device.c_str(), device.c_str());
++						return;
++					}
++
+ 					(*iter)->Primary_Block_Device = "/dev/block/" + uevent_data.block_device;
+ 					(*iter)->Alternate_Block_Device = (*iter)->Primary_Block_Device;
+ 					(*iter)->Is_Present = true;
+@@ -4029,6 +4044,7 @@
+ 					(*iter)->Is_Present = false;
+ 					(*iter)->Primary_Block_Device = "";
+ 					(*iter)->Actual_Block_Device = "";
++					(*iter)->Alternate_Block_Device = "";
+ 					Remove_Uevent_Devices((*iter)->Mount_Point);
+ 					return;
+ 				}
+@@ -5159,47 +5175,106 @@
+ 
+ void TWPartitionManager::Check_UsbOtg_Status() {
+ 	static bool mtp_was_enabled = false;
+-	static bool usb_host_active = false;
++	static bool usbotg_mounted = false;
++	TWPartition* usbotg = Find_Partition_By_Path("/usb_otg");
++	if (!usbotg)
++		return;
+ 
+-	// Native /usb_otg devices and Dash dynamic /autoN USB entries share one
+-	// host-role lifecycle.  Presence of any real USB/XHCI-backed storage turns
+-	// MTP off once; removal of the last one restores the previous MTP state.
+-	bool usb_present = false;
+-	for (auto* part : Partitions) {
+-		if (!part->Is_Storage || !part->Removable || !part->Is_Present)
+-			continue;
+-
+-		TWPartition* origin = part;
+-		if (part->Is_SubPartition && !part->SubPartition_Of.empty()) {
+-			TWPartition* parent = Find_Partition_By_Path(part->SubPartition_Of);
+-			if (parent)
+-				origin = parent;
+-		}
+-
+-		if (part->Mount_Point == "/usb_otg" ||
+-		    origin->Sysfs_Entry.find("usb") != string::npos ||
+-		    origin->Sysfs_Entry.find("xhci") != string::npos) {
+-			usb_present = true;
+-			break;
++	// Dash: uevents identify the whole USB disk. Resolve exactly one usable
++	// filesystem into the native /usb_otg object. Prefer the largest valid
++	// child partition; fall back to a filesystem written directly to the disk.
++	if (!usbotg->Is_Present && !usbotg->Alternate_Block_Device.empty() &&
++	    TWFunc::Path_Exists(usbotg->Alternate_Block_Device)) {
++		const std::string disk_path = usbotg->Alternate_Block_Device;
++		const std::string disk_name = TWFunc::Get_Filename(disk_path);
++		const std::string sysfs_dir = "/sys/class/block/" + disk_name;
++		std::vector<std::string> candidates;
++
++		DIR* dir = opendir(sysfs_dir.c_str());
++		if (dir) {
++			struct dirent* de;
++			while ((de = readdir(dir)) != nullptr) {
++				const std::string name = de->d_name;
++				if (name == "." || name == ".." || name.compare(0, disk_name.size(), disk_name) != 0 ||
++				    name.size() <= disk_name.size())
++					continue;
++				if (!TWFunc::Path_Exists(sysfs_dir + "/" + name + "/partition"))
++					continue;
++				const std::string block = "/dev/block/" + name;
++				if (TWFunc::Path_Exists(block))
++					candidates.push_back(block);
++			}
++			closedir(dir);
++		}
++
++		// Also accept superfloppy-style media with a filesystem on the whole disk.
++		candidates.push_back(disk_path);
++
++		std::string best_block;
++		std::string best_fs;
++		unsigned long long best_size = 0;
++		for (const auto& block : candidates) {
++			TWPartition probe;
++			probe.Fstab_File_System = "auto";
++			probe.Current_File_System = "auto";
++			probe.Primary_Block_Device = block;
++			probe.Actual_Block_Device = block;
++			probe.Is_Present = true;
++			probe.Check_FS_Type();
++			if (probe.Current_File_System == "auto" || !probe.Is_File_System(probe.Current_File_System))
++				continue;
++
++			const unsigned long long size = TWFunc::IOCTL_Get_Block_Size(block.c_str());
++			if (size > best_size) {
++				best_size = size;
++				best_block = block;
++				best_fs = probe.Current_File_System;
++			}
++		}
++
++		if (!best_block.empty()) {
++			usbotg->Primary_Block_Device = best_block;
++			usbotg->Actual_Block_Device = best_block;
++			usbotg->Current_File_System = best_fs;
++			usbotg->Is_Present = true;
++			usbotg->Can_Be_Mounted = true;
++			LOGINFO("DASH USB OTG: resolved '%s' (%s, %llu bytes) as native /usb_otg\n",
++				best_block.c_str(), best_fs.c_str(), best_size);
+ 		}
+ 	}
+ 
+-	if (usb_present && !usb_host_active) {
++	const bool usb_present = usbotg->Is_Present &&
++		!usbotg->Primary_Block_Device.empty() &&
++		TWFunc::Path_Exists(usbotg->Primary_Block_Device);
++
++	if (usb_present && !usbotg_mounted) {
+ 		mtp_was_enabled = TWFunc::Toggle_MTP(false);
+-		usb_host_active = true;
+-		LOGINFO("USB host storage connected; MTP suspended for OTG lifecycle\n");
++		if (!usbotg->Mount(true)) {
++			LOGERR("DASH USB OTG: failed to mount resolved block '%s'\n",
++				usbotg->Primary_Block_Device.c_str());
++			TWFunc::Toggle_MTP(mtp_was_enabled);
++			return;
++		}
++		usbotg_mounted = true;
++		LOGINFO("DASH USB OTG: mounted native /usb_otg; MTP suspended\n");
++		if (PageManager::GetCurrentPage() == "filemanagerlist" &&
++		    DataManager::GetStrValue("tw_file_location1") == "/usb_otg")
++			gui_changePage("filemanagerlist");
+ 		return;
+ 	}
+ 
+-	if (!usb_present && usb_host_active) {
+-		usb_host_active = false;
+-		TWFunc::Toggle_MTP(mtp_was_enabled);
+-		LOGINFO("USB host storage disconnected; restored previous MTP state\n");
+-
+-		const std::string location = DataManager::GetStrValue("tw_file_location1");
++	if (!usb_present && usbotg_mounted) {
++		usbotg->UnMount(false);
++		usbotg->Is_Present = false;
++		usbotg->Size = 0;
++		usbotg->Used = 0;
++		usbotg->Free = 0;
++		usbotg_mounted = false;
+ 		if (PageManager::GetCurrentPage() == "filemanagerlist" &&
+-		    (location == "/usb_otg" || location.compare(0, 5, "/auto") == 0))
++		    DataManager::GetStrValue("tw_file_location1") == "/usb_otg")
+ 			gui_changePage("filemanagerlist");
++		TWFunc::Toggle_MTP(mtp_was_enabled);
++		LOGINFO("DASH USB OTG: disconnected; restored previous MTP state\n");
+ 	}
+ }
+ 

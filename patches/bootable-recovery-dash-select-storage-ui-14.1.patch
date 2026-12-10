@@ -1,0 +1,55 @@
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -2944,21 +2944,39 @@
+       string Current_Storage = DataManager::GetCurrentStoragePath();
+       for (iter = Partitions.begin(); iter != Partitions.end(); iter++)
+ 	{
+-	  if ((*iter)->Is_Storage)
++	  TWPartition* storage_part = *iter;
++	  if (!storage_part->Is_Storage)
++	    continue;
++
++	  if (storage_part->Removable)
+ 	    {
+-	      struct PartitionList part;
+-	      sprintf(free_space, "%llu", (*iter)->Free / 1024 / 1024);
+-	      part.Display_Name = (*iter)->Storage_Name + " (";
+-	      part.Display_Name += free_space;
+-		  part.Display_Name += gui_parse_text("{@mbyte}");
+-		  part.Display_Name += ")";
+-	      part.Mount_Point = (*iter)->Storage_Path;
+-	      if ((*iter)->Storage_Path == Current_Storage)
+-		part.selected = 1;
+-	      else
+-		part.selected = 0;
+-	      Partition_List->push_back(part);
++	      // Dynamic USB/XHCI fstab entries exist even with no media attached.
++	      // Keep absent placeholders out of every Select Storage dialog.
++	      if (!storage_part->Is_Present || !storage_part->Can_Be_Mounted)
++	        continue;
++	      // Prefer the real partitions of a USB disk over its whole-disk
++	      // parent when a partition table has been discovered.
++	      if (!storage_part->Is_SubPartition && storage_part->Has_SubPartition)
++	        continue;
+ 	    }
++
++	  struct PartitionList part;
++	  sprintf(free_space, "%llu", storage_part->Free / 1024 / 1024);
++	  if (storage_part->Removable)
++	    {
++	      part.Display_Name = gui_parse_text("{@usb_storage}");
++	      if (storage_part->Storage_Name.compare(0, 8, "Storage ") == 0)
++	        part.Display_Name += storage_part->Storage_Name.substr(7);
++	    }
++	  else
++	    part.Display_Name = storage_part->Storage_Name;
++	  part.Display_Name += " (";
++	  part.Display_Name += free_space;
++	  part.Display_Name += gui_parse_text("{@mbyte}");
++	  part.Display_Name += ")";
++	  part.Mount_Point = storage_part->Storage_Path;
++	  part.selected = storage_part->Storage_Path == Current_Storage ? 1 : 0;
++	  Partition_List->push_back(part);
+ 	}
+     }
+     else if (ListType == "usb_storage")

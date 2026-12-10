@@ -1,0 +1,73 @@
+diff --git a/twrp-functions.cpp b/twrp-functions.cpp
+index 24b7ec0..3c88dd5 100755
+--- a/twrp-functions.cpp
++++ b/twrp-functions.cpp
+@@ -2608,6 +2608,8 @@ int TWFunc::Check_MIUI_Treble(void)
+ 
+   // device name
+   string device_model = TWFunc::Fox_Property_Get("ro.orangefox.device_model");
++  if (device_model.empty())
++       device_model = TWFunc::Fox_Property_Get("ro.product.model");
+   if (!device_model.empty())
+        gui_msg(Msg("fox_device=* Device:     {1} ({2})")(device_model.c_str())(TWFunc::Fox_Property_Get("ro.product.device").c_str()));
+   else
+@@ -2683,36 +2685,13 @@ void TWFunc::Welcome_Message(void)
+     gui_msg(Msg("fox_variant=[Variant]   : {1}")(FOX_VARIANT));
+     gui_msg(Msg("fox_codebase=[Codebase]  : {1}, {2}")(Fox_Property_Get("ro.build.version.sdk").c_str())(FOX_CURRENT_DEV_STR));
+     gui_print("[Branch]    : %s\n", OF_CURRENT_BRANCH);
+-#ifdef FOX_SETTINGS_ROOT_DIRECTORY
+-    gui_msg(Msg("fox_settings=[Settings]  : {1}")(Fox_Settings_Path.c_str()));
+-#endif
+-#ifdef FOX_MISCELLANEOUS_ROOT_DIRECTORY
+-    gui_msg(Msg("fox_misc=[Misc]      : {1}")(Fox_Home.c_str()));
+-#endif
++    gui_print("[Maintainer]: %s\n", OF_MAINTAINER);
+     gui_msg(Msg("fox_build_date=[Build date]: {1}")(DataManager::GetStrValue("FOX_BUILD_DATE_REAL").c_str()));
+-    
+-    if (uppercase(FOX_BUILD) == "UNOFFICIAL")
+-      	gui_msg(Msg(msg::kWarning, "fox_build_type_unofficial=[Build type]: Unofficial. No official support for unofficial builds"));
+-    else {
+-    	gui_msg(Msg("fox_build_type=[Build type]: {1}")(FOX_BUILD_TYPE));
+-    	if (uppercase(FOX_BUILD_TYPE) == "BETA" || uppercase(FOX_BUILD_TYPE) == "STABLE") {
+-    	    string tg_link = "https://t.me/OrangeFoxChat";
+-    	    gui_msg(Msg("fox_support=[Support]   : {1}")(tg_link.c_str()));
+-    	} else {
+-    	    gui_msg(Msg(msg::kWarning, "fox_nosupport=[Support]   : No official support for unknown builds"));
+-    	}
+-    }
++
+ #ifdef OF_ENABLE_LAB
+     gui_print_color("error", "\n*** CONFIDENTIAL ALPHA. NOT FOR RELEASE!! ***\n\n");
+ #endif
+ 
+-    gui_print("\n");
+-    gui_msg(Msg(msg::kGreen, "fox_websites=OrangeFox websites:"));
+-    string download_link = "https://orangefox.download/";
+-    string faq_link = "https://wiki.orangefox.tech/guides/";
+-    gui_msg(Msg("fox_downloads=[Downloads] : {1}")(download_link.c_str()));
+-    gui_msg(Msg("fox_faq=[Guides/FAQ]: {1}")(faq_link.c_str()));
+-
+     gui_print("--------------------------\n");
+     Fox_Has_Welcomed++;
+ }
+
+diff --git a/gui/theme/portrait_hdpi/pages/settings.xml b/gui/theme/portrait_hdpi/pages/settings.xml
+--- a/gui/theme/portrait_hdpi/pages/settings.xml
++++ b/gui/theme/portrait_hdpi/pages/settings.xml
+@@ -1019,15 +1019,9 @@
+ 				<text>{@version}: %fox_actual_build%</text>
+ 			</text>
+ 
+-			<text>
+-				<font resource="orangefont" color="%text%"/>
+-				<placement x="%about_txt_x%" y="%about_txt3_y%"/>
+-				<text>{@build_type}: %fox_build_type1%</text>
+-			</text>
+-
+ 			<text>
+ 				<font resource="orangefont" color="%text%"/>
+-				<placement x="%about_txt_x%" y="%about_txt4_y%"/>
++				<placement x="%about_txt_x%" y="%about_txt3_y%"/>
+ 				<text>{@abt_device}: %fox_compatibility_fox_device%</text>
+ 			</text>
+ 			

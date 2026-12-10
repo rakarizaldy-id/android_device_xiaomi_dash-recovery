@@ -1,0 +1,493 @@
+diff --git a/data.cpp b/data.cpp
+index b9e91b6..71bfc3e 100755
+--- a/data.cpp
++++ b/data.cpp
+@@ -25,6 +25,7 @@
+ #include <sstream>
+ #include <fstream>
+ #include <cctype>
++#include <atomic>
+ #include <cutils/properties.h>
+ #include <unistd.h>
+ #include <private/android_filesystem_config.h>
+@@ -285,6 +286,9 @@ int DataManager::LoadValues(const string & filename)
+     {
+       SetBackupFolder();
+     }
++#ifdef FOX_DASH_RGB_LED
++  DashLedSettingChanged(GetIntValue(FOX_LED_COLOR) != 0);
++#endif
+   return 0;
+ }
+ 
+@@ -350,6 +354,10 @@ int DataManager::LoadPersistValues(void)
+ 
+   pthread_mutex_unlock(&m_valuesLock);
+ 
++#ifdef FOX_DASH_RGB_LED
++  DashLedSettingChanged(GetIntValue(FOX_LED_COLOR) != 0);
++#endif
++
+   /* Don't set storage nor backup paths this early */
+ 
+   loaded = true;
+@@ -571,6 +579,10 @@ int DataManager::SetValue(const string & varName, const string & value,
+     {
+       SetBackupFolder();
+     }
++#ifdef FOX_DASH_RGB_LED
++  if (varName == FOX_LED_COLOR)
++    DashLedSettingChanged(atoi(value.c_str()) != 0);
++#endif
+   gui_notifyVarChange(varName.c_str(), value.c_str());
+   return 0;
+ }
+@@ -942,6 +954,9 @@ void DataManager::SetDefaultValues()
+ #ifdef OF_NO_GREEN_LED
+     mConst.SetValue("no_green_led", "1");
+ #endif
++#ifdef FOX_DASH_RGB_LED
++    mConst.SetValue("dash_rgb_led", "1");
++#endif
+ 
+   mData.SetValue("of_reload_back", "main");
+ 
+@@ -1710,6 +1725,277 @@ void DataManager::Vibrate(const string& varName)
+ #endif
+ }
+ 
++#ifdef FOX_DASH_RGB_LED
++namespace {
++static const char* kDashLedEffect = "/sys/class/leds/aw21024_led/effect";
++static const char* kDashLedRgbColor = "/sys/class/leds/aw21024_led/rgbcolor";
++
++enum DashLedMode {
++  DASH_LED_OFF = 0,
++  DASH_LED_ACTIVITY,
++  DASH_LED_SUCCESS,
++  DASH_LED_ERROR,
++  DASH_LED_WARNING,
++  DASH_LED_PERSISTENT_RGB,
++};
++
++static pthread_t gDashLedThread;
++static pthread_mutex_t gDashLedStartLock = PTHREAD_MUTEX_INITIALIZER;
++static std::atomic<bool> gDashLedWorkerStarted(false);
++static std::atomic<bool> gDashLedPersistent(false);
++static std::atomic<bool> gDashLedOperationActive(false);
++static std::atomic<bool> gDashLedActivityVisible(false);
++static std::atomic<int> gDashLedMode(DASH_LED_OFF);
++static std::atomic<unsigned int> gDashLedGeneration(0);
++
++static bool DashLedWrite(const std::string& path, const std::string& value)
++{
++  return TWFunc::write_to_file(path, value);
++}
++
++static bool DashLedSetEffect(int effect)
++{
++  return DashLedWrite(kDashLedEffect, std::to_string(effect));
++}
++
++static bool DashLedSetSegment(int index, const char* rgb)
++{
++  std::ostringstream value;
++  value << index << " " << rgb;
++  return DashLedWrite(kDashLedRgbColor, value.str());
++}
++
++static void DashLedSetMode(DashLedMode mode)
++{
++  gDashLedMode.store(static_cast<int>(mode));
++  gDashLedGeneration.fetch_add(1);
++}
++
++static void* DashLedWorker(void*)
++{
++  static const char* colors[] = {
++    "FF0000", "FF4000", "FF8000", "FFBF00",
++    "FFFF00", "BFFF00", "80FF00", "40FF00",
++    "00FF00", "00FF40", "00FF80", "00FFBF",
++    "00FFFF", "00BFFF", "0080FF", "0040FF",
++    "0000FF", "4000FF", "8000FF", "BF00FF",
++    "FF00FF", "FF00BF", "FF0080", "FF0040"
++  };
++
++  int last_mode = -1;
++  unsigned int last_generation = 0;
++  unsigned int frame = 0;
++  int activity_delay_ticks = 0;
++  int result_ticks = 0;
++
++  for (;;) {
++    const int mode = gDashLedMode.load();
++    const unsigned int generation = gDashLedGeneration.load();
++
++    if (mode != last_mode || generation != last_generation) {
++      last_mode = mode;
++      last_generation = generation;
++      frame = 0;
++      activity_delay_ticks = 0;
++      result_ticks = 0;
++
++      switch (mode) {
++        case DASH_LED_OFF:
++          gDashLedActivityVisible.store(false);
++          DashLedSetEffect(0);
++          break;
++        case DASH_LED_ACTIVITY:
++          gDashLedActivityVisible.store(false);
++          DashLedSetEffect(0);
++          // Avoid flashing the ring for tiny GUI actions.
++          activity_delay_ticks = 20; // ~200 ms
++          break;
++        case DASH_LED_PERSISTENT_RGB:
++          gDashLedActivityVisible.store(false);
++          DashLedSetEffect(0);
++          break;
++        case DASH_LED_SUCCESS:
++          gDashLedActivityVisible.store(false);
++          DashLedSetEffect(3); // green
++          result_ticks = 150;  // ~1.5 s
++          break;
++        case DASH_LED_ERROR:
++          gDashLedActivityVisible.store(false);
++          DashLedSetEffect(2); // red
++          result_ticks = 150;
++          break;
++        case DASH_LED_WARNING:
++          gDashLedActivityVisible.store(false);
++          DashLedSetEffect(4); // blue
++          result_ticks = 150;
++          break;
++      }
++    }
++
++    if (mode == DASH_LED_ACTIVITY) {
++      if (activity_delay_ticks > 0) {
++        --activity_delay_ticks;
++        usleep(10000);
++        continue;
++      }
++
++      // Re-check state before the first visible frame.
++      if (gDashLedMode.load() != DASH_LED_ACTIVITY ||
++          gDashLedGeneration.load() != generation)
++        continue;
++
++      gDashLedActivityVisible.store(true);
++      for (int segment = 0; segment < 8; ++segment) {
++        if (gDashLedMode.load() != DASH_LED_ACTIVITY ||
++            gDashLedGeneration.load() != generation)
++          break;
++        const unsigned int color = (frame + segment * 3) % 24;
++        DashLedSetSegment(segment, colors[color]);
++      }
++      frame = (frame + 1) % 24;
++      usleep(33000);
++      continue;
++    }
++
++    if (mode == DASH_LED_PERSISTENT_RGB) {
++      for (int segment = 0; segment < 8; ++segment) {
++        if (gDashLedMode.load() != DASH_LED_PERSISTENT_RGB ||
++            gDashLedGeneration.load() != generation)
++          break;
++        const unsigned int color = (frame + segment * 3) % 24;
++        DashLedSetSegment(segment, colors[color]);
++      }
++      frame = (frame + 1) % 24;
++      usleep(33000);
++      continue;
++    }
++
++    if (mode == DASH_LED_SUCCESS ||
++        mode == DASH_LED_ERROR ||
++        mode == DASH_LED_WARNING) {
++      usleep(10000);
++      if (gDashLedMode.load() == mode &&
++          gDashLedGeneration.load() == generation &&
++          result_ticks > 0 && --result_ticks == 0) {
++        DashLedSetMode(gDashLedPersistent.load()
++            ? DASH_LED_PERSISTENT_RGB
++            : DASH_LED_OFF);
++      }
++      continue;
++    }
++
++    usleep(50000);
++  }
++
++  return nullptr;
++}
++
++static bool DashLedEnsureWorker()
++{
++  if (gDashLedWorkerStarted.load())
++    return true;
++
++  pthread_mutex_lock(&gDashLedStartLock);
++  if (!gDashLedWorkerStarted.load()) {
++    if (pthread_create(&gDashLedThread, nullptr, DashLedWorker, nullptr) != 0) {
++      pthread_mutex_unlock(&gDashLedStartLock);
++      LOGERR("DASH RGB LED: failed to start persistent LED worker\n");
++      return false;
++    }
++    pthread_detach(gDashLedThread);
++    gDashLedWorkerStarted.store(true);
++    LOGINFO("DASH RGB LED: persistent worker started\n");
++  }
++  pthread_mutex_unlock(&gDashLedStartLock);
++  return true;
++}
++
++static void DashLedRequest(DashLedMode mode)
++{
++  if (!DashLedEnsureWorker())
++    return;
++  DashLedSetMode(mode);
++}
++
++static bool SetDashRgbLed(bool enable, int ledcolor)
++{
++  if (!TWFunc::Path_Exists(kDashLedEffect))
++    return false;
++
++  const bool persistent = ledcolor != 0;
++  gDashLedPersistent.store(persistent);
++
++  // On Dash, fox_led_color is repurposed as "Always-on RGB".
++  // Legacy Leds(true/false) must never block an OrangeFox operation.
++  if (persistent) {
++    DashLedRequest(DASH_LED_PERSISTENT_RGB);
++  } else if (!gDashLedOperationActive.load() && !enable) {
++    DashLedRequest(DASH_LED_OFF);
++  }
++
++  return true;
++}
++} // namespace
++
++void DataManager::DashLedSettingChanged(bool enabled)
++{
++  gDashLedPersistent.store(enabled);
++
++  if (enabled) {
++    DashLedRequest(DASH_LED_PERSISTENT_RGB);
++  } else if (gDashLedOperationActive.load()) {
++    DashLedRequest(DASH_LED_ACTIVITY);
++  } else {
++    DashLedRequest(DASH_LED_OFF);
++  }
++
++  LOGINFO("DASH RGB LED: Always-on RGB=%d\n", enabled ? 1 : 0);
++}
++
++void DataManager::DashLedActivityStart()
++{
++  if (!TWFunc::Path_Exists(kDashLedRgbColor))
++    return;
++
++  gDashLedOperationActive.store(true);
++  gDashLedActivityVisible.store(false);
++
++  DashLedRequest(gDashLedPersistent.load()
++      ? DASH_LED_PERSISTENT_RGB
++      : DASH_LED_ACTIVITY);
++}
++
++void DataManager::DashLedOperationEnd(bool success)
++{
++  gDashLedOperationActive.store(false);
++
++  if (gDashLedPersistent.load()) {
++    DashLedRequest(DASH_LED_PERSISTENT_RGB);
++    return;
++  }
++
++  // Tiny actions that never made the activity ring visible stay silent.
++  if (!gDashLedActivityVisible.load()) {
++    DashLedRequest(DASH_LED_OFF);
++    return;
++  }
++
++  DashLedRequest(success ? DASH_LED_SUCCESS : DASH_LED_ERROR);
++}
++
++void DataManager::DashLedWarning()
++{
++  if (!TWFunc::Path_Exists(kDashLedEffect))
++    return;
++
++  if (gDashLedPersistent.load())
++    DashLedRequest(DASH_LED_PERSISTENT_RGB);
++  else
++    DashLedRequest(DASH_LED_WARNING);
++}
++#endif
++
++
+ #ifdef OF_CLASSIC_LEDS_FUNCTION
+ // use R9.x Leds function
+ void DataManager::Leds(bool enable)
+@@ -1733,6 +2019,11 @@ void DataManager::Leds(bool enable)
+   DataManager::GetValue("tw_action_vibrate", install_vibrate_value);
+   DataManager::GetValue("fox_led_color", ledcolor);
+ 
++#ifdef FOX_DASH_RGB_LED
++  if (SetDashRgbLed(enable, ledcolor))
++    return;
++#endif
++
+   if (!TWFunc::Path_Exists("/sys/class/leds/white/brightness"))
+   {
+     LOGINFO("DEBUG - found white led on /sys/class/leds/white/ path\n");
+@@ -1788,6 +2079,11 @@ void DataManager::Leds(bool enable)
+   DataManager::GetValue("tw_action_vibrate", install_vibrate_value);
+   DataManager::GetValue("fox_led_color", ledcolor);
+ 
++#ifdef FOX_DASH_RGB_LED
++  if (SetDashRgbLed(enable, ledcolor))
++    return;
++#endif
++
+   if (!enable && stat(bs.c_str(), &st) == 0)
+     {
+       TWFunc::write_to_file(bs, "0");
+diff --git a/data.hpp b/data.hpp
+index b88495f..d9d70c1 100755
+--- a/data.hpp
++++ b/data.hpp
+@@ -62,6 +62,12 @@ public:
+ 	static void SetBackupFolder();
+ 	static void SetDefaultValues();
+ 	static void Leds(bool enable);	
++#ifdef FOX_DASH_RGB_LED
++	static void DashLedSettingChanged(bool enabled);
++	static void DashLedActivityStart();
++	static void DashLedOperationEnd(bool success);
++	static void DashLedWarning();
++#endif
+ 	static void Output_Version(void); // Outputs the version to a file in the TWRP folder
+ 	static void ReadSettingsFile(void);
+ 
+diff --git a/gui/action.cpp b/gui/action.cpp
+index 293dd16..98c052c 100755
+--- a/gui/action.cpp
++++ b/gui/action.cpp
+@@ -650,6 +650,9 @@ void GUIAction::operation_start(const string operation_name)
+ 	DataManager::SetValue("tw_operation", operation_name);
+ 	DataManager::SetValue("tw_operation_state", 0);
+ 	DataManager::SetValue("tw_operation_status", 0);
++#ifdef FOX_DASH_RGB_LED
++	DataManager::DashLedActivityStart();
++#endif
+ 	bool tw_ab_device = TWFunc::get_log_dir() != CACHE_LOGS_DIR;
+ 	DataManager::SetValue("tw_ab_device", tw_ab_device);
+ }
+@@ -674,6 +677,9 @@ void GUIAction::operation_end(const int operation_status)
+ 		}
+ 	}
+ 	DataManager::SetValue("tw_operation_state", 1);
++#ifdef FOX_DASH_RGB_LED
++	DataManager::DashLedOperationEnd(DataManager::GetIntValue("tw_operation_status") == 0);
++#endif
+ 	DataManager::SetValue(TW_ACTION_BUSY, 0);
+ 	blankTimer.resetTimerAndUnblank();
+ 	property_set("orangefox.action_complete", "1");
+diff --git a/gui/theme/common/languages/en.xml b/gui/theme/common/languages/en.xml
+index 7c64c5a..3932f9e 100644
+--- a/gui/theme/common/languages/en.xml
++++ b/gui/theme/common/languages/en.xml
+@@ -1055,6 +1055,8 @@
+ 
+ 		<string name="fox_led_title">LED Settings</string>
+ 		<string name="fox_use_green_led">Use green led color</string>
++		<string name="fox_dash_rgb_title">RGB ring</string>
++		<string name="fox_dash_rgb_always_on">Always-on RGB</string>
+ 		<string name="fox_boot_fastcharge">Force fast charge</string>
+ 
+ 		<!-- OTA -->
+diff --git a/gui/theme/common/languages/id_ID.xml b/gui/theme/common/languages/id_ID.xml
+index 1993138..b948869 100644
+--- a/gui/theme/common/languages/id_ID.xml
++++ b/gui/theme/common/languages/id_ID.xml
+@@ -1053,6 +1053,8 @@
+ 
+ 		<string name="fox_led_title">Pengaturan HW</string>
+ 		<string name="fox_use_green_led">Pakai led warna hijau</string>
++		<string name="fox_dash_rgb_title">Cincin RGB</string>
++		<string name="fox_dash_rgb_always_on">RGB selalu aktif</string>
+ 		<string name="fox_boot_fastcharge">Paksa pengisian cepat</string>
+ 
+ 		<!-- OTA -->
+diff --git a/gui/theme/portrait_hdpi/pages/settings.xml b/gui/theme/portrait_hdpi/pages/settings.xml
+index db82784..5a00fdd 100644
+--- a/gui/theme/portrait_hdpi/pages/settings.xml
++++ b/gui/theme/portrait_hdpi/pages/settings.xml
+@@ -536,18 +536,34 @@
+ 
+ 			<text style="caption">
+ 				<condition var1="no_green_led" op="!=" var2="1"/>
++				<condition var1="dash_rgb_led" op="!=" var2="1"/>
+ 				<placement x="%col1_x_caption%" y="%row4_2a_y%"/>
+ 				<text>{@fox_led_title}</text>
+ 			</text>
+ 
+ 			<listbox style="settingslist">
+ 				<condition var1="no_green_led" op="!=" var2="1"/>
++				<condition var1="dash_rgb_led" op="!=" var2="1"/>
+ 				<placement x="0" y="%row4_3a_y%" w="%screen_w%" h="%lb_l1%"/>
+ 				<listitem name="{@fox_use_green_led}">
+ 					<data variable="fox_led_color"/>
+ 				</listitem>
+ 			</listbox>
+ 
++			<text style="caption">
++				<condition var1="dash_rgb_led" var2="1"/>
++				<placement x="%col1_x_caption%" y="%row4_2a_y%"/>
++				<text>{@fox_dash_rgb_title}</text>
++			</text>
++
++			<listbox style="settingslist">
++				<condition var1="dash_rgb_led" var2="1"/>
++				<placement x="0" y="%row4_3a_y%" w="%screen_w%" h="%lb_l1%"/>
++				<listitem name="{@fox_dash_rgb_always_on}">
++					<data variable="fox_led_color"/>
++				</listitem>
++			</listbox>
++
+ 			<template name="gestures"/>
+ 
+ 			<action>
+diff --git a/orangefox.mk b/orangefox.mk
+index 14aa3b7..7a232cb 100644
+--- a/orangefox.mk
++++ b/orangefox.mk
+@@ -661,6 +661,11 @@ ifeq ($(OF_SUPPORT_VBMETA_AVB2_PATCHING),1)
+     LOCAL_CFLAGS += -DOF_SUPPORT_VBMETA_AVB2_PATCHING='"1"'
+ endif
+ 
++# Dash uses the AW21024 RGB ring instead of the generic green/red LED interface.
++ifeq ($(TARGET_PRODUCT),twrp_dash)
++    LOCAL_CFLAGS += -DFOX_DASH_RGB_LED=1
++endif
++
+ # custom settings directory
+ ifeq ($(FOX_USE_DATA_RECOVERY_FOR_SETTINGS),1)
+     ifneq ($(FOX_SETTINGS_ROOT_DIRECTORY),)
+diff --git a/orangefox_defaults.go b/orangefox_defaults.go
+index 4fdfdab..32159e0 100644
+--- a/orangefox_defaults.go
++++ b/orangefox_defaults.go
+@@ -41,6 +41,10 @@ func fox_globalFlags(ctx android.BaseContext) []string {
+ 		foxflags = append(foxflags, "-DFOX_ALLOW_EARLY_SETTINGS_LOAD=1")
+ 	}
+ 
++	if ctx.AConfig().Getenv("TARGET_PRODUCT") == "twrp_dash" {
++		foxflags = append(foxflags, "-DFOX_DASH_RGB_LED=1")
++	}
++
+ 	if ctx.AConfig().Getenv("FOX_SETTINGS_ROOT_DIRECTORY") != "" {
+ 		foxflags = append(foxflags, "-DFOX_SETTINGS_ROOT_DIRECTORY="+"\""+ctx.AConfig().Getenv("FOX_SETTINGS_ROOT_DIRECTORY")+"\"")
+ 	}

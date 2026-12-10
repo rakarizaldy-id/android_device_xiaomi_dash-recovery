@@ -1,0 +1,20 @@
+--- a/FoxExtras/sbin/fox_list_apps
++++ b/FoxExtras/sbin/fox_list_apps
+@@ -41,7 +41,7 @@ Do_Get_List() {
+ 	   AAPT="$AAPT1"
+ 	   [ ! -f "$AAPT1" ] && AAPT="$AAPT2"
+ 	   for pkgname in $(ls /data/app/* | cut -d':' -f2 | cut -d'-' -f1 | sed "/^$/d" ) ; do
+-	       	fullpath=$(ls /data/app/*/* | grep $pkgname | cut -d':' -f1)
++	       	fullpath=$(ls -d /data/app/*/"$pkgname"-* 2>/dev/null | head -n 1)
+ 	       	if [ -f "$fullpath/base.apk" ]; then
+ 	           name=$($AAPT dump badging "$fullpath/base.apk" | grep "$namestr" | sed "s/"$namestr"//" | sed "s/'//" | sed "s/'//")
+ 	           if [ -n "$name" -a -f "$list/$name" ]; then
+@@ -53,7 +53,7 @@ Do_Get_List() {
+ 	   done
+ 	else
+ 	   for pkgname in $(ls /data/app/* | cut -d':' -f2 | cut -d'-' -f1 | sed "/^$/d" ) ; do
+-		fullpath=$(ls /data/app/*/* | grep $pkgname | cut -d':' -f1)
++		fullpath=$(ls -d /data/app/*/"$pkgname"-* 2>/dev/null | head -n 1)
+ 		[ -f "$fullpath/base.apk" ] && echo "$fullpath" > "$list/$pkgname"
+ 	   done
+ 	fi

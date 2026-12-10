@@ -1,0 +1,238 @@
+diff --git a/FsCrypt.cpp b/FsCrypt.cpp
+index 71bdbe3..1196365 100644
+--- a/FsCrypt.cpp
++++ b/FsCrypt.cpp
+@@ -596,6 +596,19 @@ static bool prepare_special_dirs() {
+     return true;
+ }
+ 
++// Recovery can unmount/remount userdata while keeping vold in the same process.
++// Restore any CE policies retained in the session provisioning keyring.
++static bool try_reload_ce_keys() {
++    LOG(INFO) << "try_reload_ce_keys";
++    for (const auto& it : s_ce_policies) {
++        if (!android::vold::reloadKeyFromSessionKeyring(DATA_MNT_POINT, it.second.internal)) {
++            LOG(ERROR) << "Failed to reload CE key from session keyring for user " << it.first;
++            return false;
++        }
++    }
++    return true;
++}
++
+ bool fscrypt_init_user0_done;
+ 
+ bool fscrypt_init_user0() {
+@@ -629,6 +642,10 @@ bool fscrypt_init_user0() {
+         return false;
+     }
+ 
++    if (IsFbeEnabled() && !s_ce_policies.empty()) {
++        if (!try_reload_ce_keys()) return false;
++    }
++
+     fscrypt_init_user0_done = true;
+     return true;
+ }
+diff --git a/KeyStorage.cpp b/KeyStorage.cpp
+index a186c04..01dfbfd 100644
+--- a/KeyStorage.cpp
++++ b/KeyStorage.cpp
+@@ -337,7 +337,7 @@ static KeystoreOperation BeginKeystoreOp(Keystore& keystore, const std::string&
+     LOG(INFO) << "reading blob_file: " << blob_file;
+     std::string blob_dir(kFn_keymaster_key_blob);
+     std::string temp_dir = "/tmp/" + blob_dir + "/";
+-    if (TEMP_FAILURE_RETRY(mkdir(temp_dir.c_str(), 0700)) == -1) {
++    if (TEMP_FAILURE_RETRY(mkdir(temp_dir.c_str(), 0700)) == -1 && errno != EEXIST) {
+         PLOG(ERROR) << "key mkdir " << temp_dir;
+     }
+     auto upgraded_blob_file = temp_dir + kFn_keymaster_key_blob;
+diff --git a/KeyUtil.cpp b/KeyUtil.cpp
+index 7cad609..7d65e1d 100644
+--- a/KeyUtil.cpp
++++ b/KeyUtil.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "KeyUtil.h"
+ 
++#include <cerrno>
+ #include <iomanip>
+ #include <sstream>
+ #include <string>
+@@ -28,6 +29,7 @@
+ 
+ #include <android-base/file.h>
+ #include <android-base/logging.h>
++#include <keyutils.h>
+ 
+ #include "KeyStorage.h"
+ #include "Utils.h"
+@@ -101,6 +103,67 @@ static std::string keyrefstring(const std::string& raw_ref) {
+     return o.str();
+ }
+ 
++// Recovery does not execute Android init's installkey builtin.  Keep a
++// session-level fscrypt keyring so keys installed into the filesystem can be
++// provisioned again after recovery unmount/remount cycles.
++static bool fscryptKeyring(key_serial_t* device_keyring) {
++    *device_keyring = keyctl_search(KEY_SPEC_SESSION_KEYRING, "keyring", "fscrypt", 0);
++    if (*device_keyring != -1) return true;
++
++    const int search_errno = errno;
++    if (search_errno != ENOKEY) {
++        errno = search_errno;
++        PLOG(ERROR) << "Unable to find device fscrypt keyring";
++        return false;
++    }
++
++    *device_keyring = add_key("keyring", "fscrypt", nullptr, 0, KEY_SPEC_SESSION_KEYRING);
++    if (*device_keyring == -1) {
++        PLOG(ERROR) << "DASH_FSCRYPT: failed to create fscrypt session keyring";
++        return false;
++    }
++    LOG(INFO) << "DASH_FSCRYPT: created fscrypt session keyring id=" << *device_keyring;
++    return true;
++}
++
++static bool installProvisioningKey(const KeyBuffer& key, const std::string& ref,
++                                   const fscrypt_key_specifier& key_spec) {
++    key_serial_t device_keyring;
++    if (!fscryptKeyring(&device_keyring)) return false;
++
++    KeyBuffer buf(sizeof(fscrypt_provisioning_key_payload) + key.size(), 0);
++    fscrypt_provisioning_key_payload& provisioning_key =
++            *reinterpret_cast<fscrypt_provisioning_key_payload*>(buf.data());
++    memcpy(provisioning_key.raw, key.data(), key.size());
++    provisioning_key.type = key_spec.type;
++
++    key_serial_t key_id = add_key("fscrypt-provisioning", ref.c_str(), &provisioning_key,
++                                  buf.size(), device_keyring);
++    if (key_id == -1) {
++        PLOG(ERROR) << "Failed to insert fscrypt-provisioning key for " << ref
++                    << " into session keyring";
++        return false;
++    }
++    LOG(INFO) << "Added fscrypt-provisioning key for " << ref << " to session keyring";
++    return true;
++}
++
++static bool evictProvisioningKey(const std::string& ref) {
++    key_serial_t device_keyring;
++    if (!fscryptKeyring(&device_keyring)) return false;
++
++    auto key_serial = keyctl_search(device_keyring, "fscrypt-provisioning", ref.c_str(), 0);
++    if (key_serial == -1 && errno != ENOKEY) {
++        PLOG(ERROR) << "Error searching session keyring for fscrypt-provisioning key for " << ref;
++        return false;
++    }
++    if (key_serial != -1 && keyctl_unlink(key_serial, device_keyring) != 0) {
++        PLOG(ERROR) << "Failed to unlink fscrypt-provisioning key for " << ref;
++        return false;
++    }
++    return true;
++}
++
+ // Build a struct fscrypt_key_specifier for use in the key management ioctls.
+ static bool buildKeySpecifier(fscrypt_key_specifier* spec, const EncryptionPolicy& policy) {
+     switch (policy.options.version) {
+@@ -182,8 +245,20 @@ bool installKey(const std::string& mountpoint, const EncryptionOptions& options,
+         return false;
+     }
+ 
+-    if (ioctl(fd, FS_IOC_ADD_ENCRYPTION_KEY, arg) != 0) {
+-        PLOG(ERROR) << "Failed to install fscrypt key to " << mountpoint;
++    errno = 0;
++    const int rc = ioctl(fd, FS_IOC_ADD_ENCRYPTION_KEY, arg);
++    const int saved_errno = errno;
++    LOG(INFO) << "DASH_FSCRYPT: FS_IOC_ADD_ENCRYPTION_KEY"
++              << " rc=" << rc << " errno=" << saved_errno
++              << " mount=" << mountpoint
++              << " policy_version=" << options.version
++              << " hw_wrapped=" << options.use_hw_wrapped_key
++              << " raw_size=" << arg->raw_size
++              << " flags=" << arg->__flags
++              << " key_spec_type=" << arg->key_spec.type;
++    if (rc != 0) {
++        errno = saved_errno;
++        PLOG(ERROR) << "DASH_FSCRYPT: Failed to install fscrypt key to " << mountpoint;
+         return false;
+     }
+ 
+@@ -192,8 +267,10 @@ bool installKey(const std::string& mountpoint, const EncryptionOptions& options,
+         policy->key_raw_ref =
+                 std::string((char*)arg->key_spec.u.identifier, FSCRYPT_KEY_IDENTIFIER_SIZE);
+     }
+-    LOG(INFO) << "Installed fscrypt key with ref " << keyrefstring(policy->key_raw_ref) << " to "
+-               << mountpoint;
++    const std::string ref = keyrefstring(policy->key_raw_ref);
++    LOG(INFO) << "Installed fscrypt key with ref " << ref << " to " << mountpoint;
++
++    if (!installProvisioningKey(key, ref, arg->key_spec)) return false;
+     return true;
+ }
+ 
+@@ -292,6 +369,8 @@ bool evictKey(const std::string& mountpoint, const EncryptionPolicy& policy) {
+         std::thread busyFilesThread(waitForBusyFiles, arg.key_spec, ref, mountpoint);
+         busyFilesThread.detach();
+     }
++
++    if (!evictProvisioningKey(ref)) return false;
+     return true;
+ }
+ 
+@@ -313,5 +392,41 @@ bool retrieveOrGenerateKey(const std::string& key_path, const std::string& tmp_p
+     return true;
+ }
+ 
++bool reloadKeyFromSessionKeyring(const std::string& mountpoint, const EncryptionPolicy& policy) {
++    const std::lock_guard<std::mutex> lock(fscrypt_keyring_mutex);
++
++    key_serial_t device_keyring;
++    if (!fscryptKeyring(&device_keyring)) return false;
++
++    const std::string ref = keyrefstring(policy.key_raw_ref);
++    auto key_serial = keyctl_search(device_keyring, "fscrypt-provisioning", ref.c_str(), 0);
++    if (key_serial == -1) {
++        PLOG(ERROR) << "Failed to find fscrypt-provisioning key for " << ref
++                    << " in session keyring";
++        return false;
++    }
++
++    android::base::unique_fd fd(open(mountpoint.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
++    if (fd == -1) {
++        PLOG(ERROR) << "Failed to open " << mountpoint << " to reload fscrypt key";
++        return false;
++    }
++
++    struct fscrypt_add_key_arg arg;
++    memset(&arg, 0, sizeof(arg));
++    if (!buildKeySpecifier(&arg.key_spec, policy)) return false;
++    arg.key_id = key_serial;
++    if (policy.options.use_hw_wrapped_key) arg.__flags |= __FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
++
++    if (ioctl(fd, FS_IOC_ADD_ENCRYPTION_KEY, &arg) != 0) {
++        PLOG(ERROR) << "Failed to reload fscrypt-provisioning key for " << ref
++                    << " into " << mountpoint;
++        return false;
++    }
++
++    LOG(INFO) << "Reloaded fscrypt-provisioning key for " << ref << " into " << mountpoint;
++    return true;
++}
++
+ }  // namespace vold
+ }  // namespace android
+diff --git a/KeyUtil.h b/KeyUtil.h
+index cc1a1f9..1f3dbd7 100644
+--- a/KeyUtil.h
++++ b/KeyUtil.h
+@@ -60,6 +60,10 @@ bool retrieveOrGenerateKey(const std::string& key_path, const std::string& tmp_p
+                            const KeyAuthentication& key_authentication, const KeyGeneration& gen,
+                            KeyBuffer* key);
+ 
++// Reinstall a key retained in recovery's session-level fscrypt provisioning keyring.
++bool reloadKeyFromSessionKeyring(const std::string& mountpoint,
++                                 const android::fscrypt::EncryptionPolicy& policy);
++
+ }  // namespace vold
+ }  // namespace android
+ 

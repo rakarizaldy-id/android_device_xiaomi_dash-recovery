@@ -1,0 +1,69 @@
+diff --git a/twrp.cpp b/twrp.cpp
+index c9fdc57..ffd56aa 100644
+--- a/twrp.cpp
++++ b/twrp.cpp
+@@ -60,6 +60,9 @@ extern "C" {
+ #include "variables.h"
+ #include "startupArgs.hpp"
+ #include "twrpAdbBuFifo.hpp"
++#ifdef TW_LOAD_VENDOR_MODULES_DEFERRED
++#include "kernel_module_loader.hpp"
++#endif
+ #ifdef TW_USE_NEW_MINADBD
+ // #include "minadbd/minadbd.h"
+ #else
+@@ -83,6 +86,20 @@ static void Print_Prop(const char *key, const char *name, void *cookie) {
+ 	printf("%s=%s\n", key, name);
+ }
+ 
++#ifdef TW_LOAD_VENDOR_MODULES_DEFERRED
++static void Start_Deferred_Vendor_Modules() {
++	if (android::base::GetBoolProperty("twrp.modules.deferred.started", false))
++		return;
++
++	// Mark before spawning so the encrypted-page path and the normal-GUI fallback
++	// cannot race into starting the same deferred set twice.
++	android::base::SetProperty("twrp.modules.deferred.started", "true");
++	std::thread([]() {
++		KernelModuleLoader::Load_Deferred_Vendor_Modules();
++	}).detach();
++}
++#endif
++
+ static void Decrypt_Page(bool SkipDecryption, bool datamedia) {
+ 	// Offer to decrypt if the device is encrypted
+ 	if (DataManager::GetIntValue(TW_IS_ENCRYPTED) != 0) {
+@@ -94,6 +111,11 @@ static void Decrypt_Page(bool SkipDecryption, bool datamedia) {
+ 			LOGINFO("Is encrypted, do decrypt page first\n");
+ 			if (DataManager::GetIntValue(TW_IS_FBE))
+ 				DataManager::SetValue("tw_crypto_user_id", "0");
++#ifdef TW_LOAD_VENDOR_MODULES_DEFERRED
++			// gui_startPage() is blocking here until the user leaves the decrypt page.
++			// Start non-critical modules first so they initialize while the PIN page is interactive.
++			Start_Deferred_Vendor_Modules();
++#endif
+ 			if (gui_startPage("decrypt", 1, 1) != 0) {
+ 				LOGERR("Failed to start decrypt GUI page.\n");
+ 			} else {
+@@ -115,6 +137,8 @@ static void Decrypt_Page(bool SkipDecryption, bool datamedia) {
+ static void process_fastbootd_mode() {
+ 		LOGINFO("starting fastboot\n");
+ 
++		TWFunc::RunFoxScript("/system/bin/prefastboot.sh", "");
++
+ 		if (android::base::GetBoolProperty("ro.boot.dynamic_partitions", false)) {
+ 			PartitionManager.Unmap_Super_Devices();
+ 		}
+@@ -638,6 +662,12 @@ int main(int argc, char **argv) {
+ 	// Fox extra setup
+   	TWFunc::Setup_Verity_Forced_Encryption();
+ 
++#ifdef TW_LOAD_VENDOR_MODULES_DEFERRED
++	// Fallback for unencrypted/skip-decrypt paths. Encrypted boots start this
++	// before the blocking decrypt page, and the helper prevents duplicate starts.
++	Start_Deferred_Vendor_Modules();
++#endif
++
+ 	// Launch the main GUI
+ 	if (Fox_CheckReload_Themes()) {
+ 		//[f/d] Start UI using reapply_settings page (executed on recovery startup)

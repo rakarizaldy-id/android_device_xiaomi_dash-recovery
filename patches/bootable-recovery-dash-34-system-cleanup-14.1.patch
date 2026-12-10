@@ -1,0 +1,324 @@
+--- a/Android.mk
++++ b/Android.mk
+@@ -356,6 +356,9 @@
+ endif
+ ifeq ($(TW_PREDECRYPT_INIT_SYNC),true)
+     LOCAL_CFLAGS += -DTW_PREDECRYPT_INIT_SYNC
++endif
++ifeq ($(TW_SKIP_KEYMASTER_VERSION_DETECT),true)
++    LOCAL_CFLAGS += -DTW_SKIP_KEYMASTER_VERSION_DETECT
+ endif
+ ifeq ($(TW_DASH_MANUAL_REFLASH_CURRENT_DEFAULT),true)
+     LOCAL_CFLAGS += -DTW_DASH_MANUAL_REFLASH_CURRENT_DEFAULT
+--- a/data.cpp
++++ b/data.cpp
+@@ -775,9 +775,7 @@
+   mConst.SetValue("fox_media_rw_data_file", FOX_MEDIA_RW_DATA_FILE);
+   mConst.SetValue("fox_navbar_path", FOX_NAVBAR_PATH);
+   mConst.SetValue("fox_ota_path", FOX_OTA_PATH);
+-  mConst.SetValue("aroma_fm_zip", Fox_Home_Files + "/AromaFM/AromaFM.zip");
+   #ifndef FOX_DELETE_INITD_ADDON
+-  mConst.SetValue("of_initd_zip", Fox_Home_Files + "/OF_initd.zip");
+   #endif
+   //
+ 
+--- a/kernel_module_loader.cpp
++++ b/kernel_module_loader.cpp
+@@ -80,13 +80,26 @@
+ 
+ 		for (const auto& line : softdep_lines) {
+ 			auto fields = android::base::Split(android::base::Trim(line), " ");
+-			if (fields.size() < 3 || fields[0] != "softdep")
++			if (fields.size() < 4 || fields[0] != "softdep")
+ 				continue;
+ 			if (selected.find(Module_Basename(fields[1])) == selected.end())
+ 				continue;
++			bool saw_state = false;
++			bool valid = true;
+ 			for (size_t i = 2; i < fields.size(); ++i) {
+-				if (fields[i].empty() || fields[i] == "pre:" ||
+-						fields[i] == "post:")
++				if (fields[i] == "pre:" || fields[i] == "post:") {
++					saw_state = true;
++					continue;
++				}
++				if (!saw_state) {
++					valid = false;
++					break;
++				}
++			}
++			if (!valid || !saw_state)
++				continue;
++			for (size_t i = 2; i < fields.size(); ++i) {
++				if (fields[i] == "pre:" || fields[i] == "post:")
+ 					continue;
+ 				if (selected.insert(Module_Basename(fields[i])).second)
+ 					changed = true;
+@@ -95,6 +108,77 @@
+ 	} while (changed);
+ 
+ 	return selected;
++}
++
++bool Write_Selected_Module_Metadata(
++        const std::string& module_dir,
++        const std::string& dest_dir,
++        const std::set<std::string>& selected) {
++    auto selected_token = [&selected](const std::string& token) {
++        return selected.find(Module_Basename(token)) != selected.end();
++    };
++
++    auto write_filtered = [&](const std::string& filename, int kind) {
++        std::string input;
++        std::string output;
++        if (android::base::ReadFileToString(module_dir + "/" + filename, &input)) {
++            for (const auto& raw : android::base::Split(input, "\n")) {
++                const std::string line = android::base::Trim(raw);
++                if (line.empty())
++                    continue;
++                const auto fields = android::base::Split(line, " ");
++                bool keep = false;
++                switch (kind) {
++                    case 0: { // modules.dep
++                        const auto colon = line.find(':');
++                        keep = colon != std::string::npos &&
++                               selected_token(android::base::Trim(line.substr(0, colon)));
++                        break;
++                    }
++                    case 1: // modules.alias
++                        keep = fields.size() == 3 && fields[0] == "alias" &&
++                               selected_token(fields[2]);
++                        break;
++                    case 2: { // modules.softdep
++                        if (fields.size() < 4 || fields[0] != "softdep" ||
++                            !selected_token(fields[1]))
++                            break;
++                        bool saw_state = false;
++                        keep = true;
++                        for (size_t i = 2; i < fields.size(); ++i) {
++                            if (fields[i] == "pre:" || fields[i] == "post:") {
++                                saw_state = true;
++                                continue;
++                            }
++                            if (!saw_state || !selected_token(fields[i])) {
++                                keep = false;
++                                break;
++                            }
++                        }
++                        keep = keep && saw_state;
++                        break;
++                    }
++                    case 3: // modules.options
++                        keep = fields.size() >= 2 && fields[0] == "options" &&
++                               selected_token(fields[1]);
++                        break;
++                    case 4: // modules.blocklist
++                        keep = fields.size() == 2 && fields[0] == "blocklist" &&
++                               selected_token(fields[1]);
++                        break;
++                }
++                if (keep)
++                    output += line + "\n";
++            }
++        }
++        return android::base::WriteStringToFile(output, dest_dir + "/" + filename);
++    };
++
++    return write_filtered("modules.dep", 0) &&
++           write_filtered("modules.alias", 1) &&
++           write_filtered("modules.softdep", 2) &&
++           write_filtered("modules.options", 3) &&
++           write_filtered("modules.blocklist", 4);
+ }
+ 
+ } // namespace
+@@ -152,6 +236,10 @@
+ 	TWPartition* ven_dlkm = PartitionManager.Find_Partition_By_Path("/vendor_dlkm");
+ 	vendor_module_dirs.push_back(VENDOR_MODULE_DIR);
+ 	vendor_module_dirs.push_back(vendor_base_dir + "/1.1");
++	// Device recovery may carry a small KMI-compatible override set here.
++	// It is tried before platform/ROM modules, while normal ROM modules remain
++	// the fallback when an override cannot load.
++	module_dirs.push_back(base_dir + "/recovery");
+ 	module_dirs.push_back(base_dir);
+ 
+ 	struct utsname uts;
+@@ -340,8 +428,9 @@
+ 		std::string filename = de->d_name;
+ 		bool is_module = android::base::EndsWith(filename, ".ko");
+ #ifdef TW_LOAD_VENDOR_MODULES_SELECTIVE_COPY
+-		if (is_module &&
+-				selected_modules.find(filename) == selected_modules.end())
++		if (!is_module)
++			continue;
++		if (selected_modules.find(filename) == selected_modules.end())
+ 			continue;
+ #endif
+ 		std::string src = module_dir + "/" + filename;
+@@ -358,6 +447,11 @@
+ 	closedir(d);
+ 
+ #ifdef TW_LOAD_VENDOR_MODULES_SELECTIVE_COPY
++	if (!Write_Selected_Module_Metadata(module_dir, ramdisk_dir, selected_modules)) {
++		LOGERR("Unable to write selective module metadata for %s\n", module_dir.c_str());
++		return false;
++	}
++	copied_metadata = 5;
+ 	LOGINFO("Selective module copy: %s modules=%d metadata=%d "
+ 		"requested=%zu closure=%zu\n",
+ 		module_dir.c_str(), copied_modules, copied_metadata,
+--- a/partition.cpp
++++ b/partition.cpp
+@@ -246,6 +246,7 @@
+ 	Sysfs_Entry = "";
+ 	Actual_Block_Device = "";
+ 	Primary_Block_Device = "";
++	Logical_Partition_Name = "";
+ 	Alternate_Block_Device = "";
+ 	Removable = false;
+ 	Is_Present = false;
+@@ -381,6 +382,8 @@
+ 					LOGERR("Until we get better BML support, you will have to find and provide the full block device path to the BML devices e.g. /dev/block/bml9 instead of the partition name\n");
+ 			} else {
+ 				Primary_Block_Device = ptr;
++				if (fstab_version == 2 && *ptr != '/')
++					Logical_Partition_Name = ptr;
+ 				if (*ptr == '/')
+ 					Find_Real_Block_Device(Primary_Block_Device, Display_Error);
+ 			}
+@@ -3873,4 +3876,8 @@
+ string TWPartition::Get_Mount_Point() {
+ 	return Mount_Point;
+ }
++
++string TWPartition::Get_Logical_Partition_Name() {
++	return Logical_Partition_Name;
++}
+ //* 
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -618,8 +618,8 @@
+-#ifndef TW_LOAD_VENDOR_MODULES_KEEP_ODM
+ 	if (odm) odm->UnMount(Display_Error);
+-#endif
++#ifndef TW_SKIP_KEYMASTER_VERSION_DETECT
+ 	if (recovery_mode)
+ 		Process_Keymaster_Version(ven, false);
++#endif
+ 	if (ven) ven->UnMount(Display_Error);
+ 	return true;
+ }
+@@ -3090,45 +3092,23 @@
+     }
+     else if (ListType == "usb_storage")
+     {
+-      char free_space[255];
+-      size_t dash_usb_visible = 0;
+-      for (iter = Partitions.begin(); iter != Partitions.end(); iter++)
+-	{
+-	  TWPartition* part_src = *iter;
+-	  if (!part_src->Is_Storage || !part_src->Removable || !part_src->Is_Present ||
+-	      !part_src->Can_Be_Mounted || part_src->Size == 0)
+-	    continue;
+-
+-	  // Skip a whole-disk parent when its actual partitions are already
+-	  // represented separately (for example /auto4-1 and /auto4-2).
+-	  if (part_src->Has_SubPartition)
+-	    continue;
+-
+-	  TWPartition* origin = part_src;
+-	  if (part_src->Is_SubPartition && !part_src->SubPartition_Of.empty()) {
+-	    TWPartition* parent = Find_Partition_By_Path(part_src->SubPartition_Of);
+-	    if (parent != NULL)
+-	      origin = parent;
+-	  }
+-
+-	  // Dynamic USB-OTG entries originate from the USB/XHCI sysfs-backed
+-	  // fstab rows. Keep microSD and other removable media out of this menu.
+-	  const string& sysfs = origin->Sysfs_Entry;
+-	  if (sysfs.find("usb") == string::npos && sysfs.find("xhci") == string::npos)
+-	    continue;
+-
+-	  struct PartitionList part;
+-	  sprintf(free_space, "%llu", part_src->Free / 1024 / 1024);
+-	  part.Display_Name = part_src->Storage_Name + " (";
+-	  part.Display_Name += free_space;
+-	  part.Display_Name += gui_parse_text("{@mbyte}");
+-	  part.Display_Name += ")";
+-	  part.Mount_Point = part_src->Storage_Path;
+-	  part.selected = 0;
+-	  Partition_List->push_back(part);
+-	  if (++dash_usb_visible >= 2)
+-	    break;
+-	}
++      // Dash 33+ has exactly one native USB storage object.  The uevent/FS
++      // resolver binds the usable child filesystem into /usb_otg, so the
++      // quick-access list must not recreate the retired /autoN model.
++      TWPartition* usb = Find_Partition_By_Path("/usb_otg");
++      if (usb != NULL && usb->Is_Storage && usb->Removable && usb->Is_Present &&
++          usb->Can_Be_Mounted && usb->Size > 0) {
++        char free_space[255];
++        struct PartitionList part;
++        sprintf(free_space, "%llu", usb->Free / 1024 / 1024);
++        part.Display_Name = usb->Storage_Name + " (";
++        part.Display_Name += free_space;
++        part.Display_Name += gui_parse_text("{@mbyte}");
++        part.Display_Name += ")";
++        part.Mount_Point = usb->Storage_Path;
++        part.selected = 0;
++        Partition_List->push_back(part);
++      }
+     }
+   else if (ListType == "backup")
+     {
+@@ -4910,7 +4890,9 @@
+ 
+ bool TWPartitionManager::Prepare_Super_Volume(TWPartition* twrpPart) {
+     Fstab fstab;
+-	std::string bare_partition_name = Get_Bare_Partition_Name(twrpPart->Get_Mount_Point());
++	std::string bare_partition_name = twrpPart->Get_Logical_Partition_Name();
++	if (bare_partition_name.empty())
++		bare_partition_name = Get_Bare_Partition_Name(twrpPart->Get_Mount_Point());
+ 
+ 	Super_Partition_List.push_back(bare_partition_name);
+ 	LOGINFO("Trying to prepare %s from super partition\n", bare_partition_name.c_str());
+@@ -5009,6 +4991,10 @@
+ 	superPartition->Is_Present = true;
+ 	superPartition->Is_SubPartition = false;
+ 	superPartition->Setup_Image();
++	// Size the raw Super object immediately.  Credential-decrypt flows refresh
++	// it later, but unencrypted/default-password and pre-decrypt UI paths must
++	// not carry a stale 0-byte backup object.
++	superPartition->Update_Size(false);
+ 	Add_Partition(superPartition);
+ 	PartitionManager.Output_Partition(superPartition);
+ }
+@@ -5101,7 +5087,9 @@
+ 		LOGINFO("Checking partition: %s\n", (*iter)->Get_Mount_Point().c_str());
+ 		if ((*iter)->Is_Super) {
+ 			TWPartition *part = *iter;
+-			std::string bare_partition_name = Get_Bare_Partition_Name((*iter)->Get_Mount_Point());
++			std::string bare_partition_name = (*iter)->Get_Logical_Partition_Name();
++			if (bare_partition_name.empty())
++				bare_partition_name = Get_Bare_Partition_Name((*iter)->Get_Mount_Point());
+ 			std::string blk_device_partition = bare_partition_name;
+ 			if (DataManager::GetIntValue("of_ab_device") == 1 || DataManager::GetStrValue("tw_has_boot_slots") == "1")
+ 				blk_device_partition.append(PartitionManager.Get_Active_Slot_Suffix());
+--- a/partitions.hpp
++++ b/partitions.hpp
+@@ -182,6 +182,7 @@
+ 	bool Is_SlotSelect();                                                     // Return whether the partition is a slot partition or not
+ 	bool Get_Super_Status();						  // Returns true if partition is a super volume mounted partitions
+ 	string Get_Mount_Point();						  // Return Mount_Point or directory the current partition is mounted on
++	string Get_Logical_Partition_Name();                                     // Return bare logical name preserved from v2 fstab source
+ 	void Set_Can_Be_Backed_Up(bool val);					  // Update whether the partition can be backed up or not
+ 	void Set_Can_Be_Wiped(bool val);					  // Update whether the partition can be wiped or not
+ 
+@@ -272,6 +273,7 @@
+ 	bool Wildcard_Block_Device;                                               // If the block device contains an asterisk, we set this flag
+ 	string Sysfs_Entry;                                                       // For v2 fstab, if the "block device" starts with /devices then it is a sysfs entry that is handled by uevents
+ 	string Primary_Block_Device;                                              // Block device (e.g. /dev/block/mmcblk1p1)
++	string Logical_Partition_Name;                                           // Original bare logical name from a v2 fstab source
+ 	string Alternate_Block_Device;                                            // Alternate block device (e.g. /dev/block/mmcblk1)
+ 	string Decrypted_Block_Device;                                            // Decrypted block device available after decryption
+ 	bool Removable;                                                           // Indicates if this partition is removable -- affects how often we check overall size, if present, etc.

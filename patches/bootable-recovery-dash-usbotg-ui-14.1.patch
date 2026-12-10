@@ -1,0 +1,254 @@
+diff --git a/gui/partitionlist.cpp b/gui/partitionlist.cpp
+index 294f6d7..405c480 100644
+--- a/gui/partitionlist.cpp
++++ b/gui/partitionlist.cpp
+@@ -171,7 +171,7 @@ int GUIPartitionList::NotifyVarChange(const std::string& varName, const std::str
+ 
+ 	if (varName == mVariable && !mUpdate)
+ 	{
+-		if (ListType == "storage" || ListType == "part_option") {
++		if (ListType == "storage" || ListType == "usb_storage" || ListType == "part_option") {
+ 			currentValue = value;
+ 			SetPosition();
+ 		} else if (ListType == "backup") {
+@@ -191,7 +191,7 @@ void GUIPartitionList::SetPageFocus(int inFocus)
+ {
+ 	GUIScrollList::SetPageFocus(inFocus);
+ 	if (inFocus) {
+-		if (ListType == "storage" || ListType == "part_option" || ListType == "flashimg") {
++		if (ListType == "storage" || ListType == "usb_storage" || ListType == "part_option" || ListType == "flashimg") {
+ 			DataManager::GetValue(mVariable, currentValue);
+ 			SetPosition();
+ 		}
+@@ -324,7 +324,7 @@ void GUIPartitionList::NotifySelect(size_t item_selected)
+ 				}
+ 			}
+ 		} else if (!mVariable.empty()) {
+-			if (ListType == "storage") {
++			if (ListType == "storage" || ListType == "usb_storage") {
+ 				int i;
+ 				std::string str = mList.at(item_selected).Mount_Point;
+ 				bool update_size = false;
+diff --git a/gui/theme/portrait_hdpi/pages/files.xml b/gui/theme/portrait_hdpi/pages/files.xml
+index c4b4fc0..328607b 100644
+--- a/gui/theme/portrait_hdpi/pages/files.xml
++++ b/gui/theme/portrait_hdpi/pages/files.xml
+@@ -198,6 +198,60 @@
+ 			</input>
+ 		</page>
+ 
++		<page name="select_usb_filemanager">
++			<template name="base"/>
++
++			<text style="text_ab_title">
++				<placement x="%col1_x_indent%" y="%ab_bc_y%"/>
++				<text>{@usb_storage}</text>
++			</text>
++
++			<partitionlist style="listbox">
++				<placement x="0" y="%ab_h%" w="%screen_w%" h="%bl_fullscreen_h%"/>
++				<data name="tw_file_location1"/>
++				<listtype name="usb_storage"/>
++			</partitionlist>
++
++			<action>
++				<condition var1="tw_file_location1" op="modified"/>
++				<action function="set">tw_file_location1_tmp=tw_file_location1</action>
++				<action function="set">tw_reload_fm=1</action>
++				<action function="page">filemanagerlist</action>
++			</action>
++
++			<action>
++				<touch key="back"/>
++				<action function="page">file_quick_actions</action>
++			</action>
++		</page>
++
++		<page name="select_usb_path">
++			<template name="base"/>
++
++			<text style="text_ab_title">
++				<placement x="%col1_x_indent%" y="%ab_bc_y%"/>
++				<text>{@usb_storage}</text>
++			</text>
++
++			<partitionlist style="listbox">
++				<placement x="0" y="%ab_h%" w="%screen_w%" h="%bl_fullscreen_h%"/>
++				<data name="tw_zip_location_tmp"/>
++				<listtype name="usb_storage"/>
++			</partitionlist>
++
++			<action>
++				<condition var1="tw_zip_location_tmp" op="modified"/>
++				<action function="set">location_input_tmp=tw_zip_location_tmp</action>
++				<action function="set">tw_reload_fm=1</action>
++				<action function="page">%sp_back%</action>
++			</action>
++
++			<action>
++				<touch key="back"/>
++				<action function="page">select_path</action>
++			</action>
++		</page>
++
+ 		<page name="files_mkdir">
+ 			<template name="base_ex_key"/>
+ 
+diff --git a/gui/theme/portrait_hdpi/pages/templates/templates.xml b/gui/theme/portrait_hdpi/pages/templates/templates.xml
+index 9dd03df..a76aae7 100644
+--- a/gui/theme/portrait_hdpi/pages/templates/templates.xml
++++ b/gui/theme/portrait_hdpi/pages/templates/templates.xml
+@@ -27,10 +27,7 @@
+ 				</listitem>
+ 				<listitem name="{@usb_storage}">
+ 					<icon res="usb"/>
+-					<condition var1="fileexists" var2="/usb_otg"/>
+-					<action function="set">tw_file_location1=/usb_otg</action>
+-					<action function="set">tw_reload_fm=1</action>
+-					<action function="page">filemanagerlist</action>
++					<action function="page">select_usb_filemanager</action>
+ 				</listitem>
+ 				<listitem name="{@data_users}">
+ 					<icon res="group"/>
+@@ -88,10 +85,7 @@
+ 				</listitem>
+ 				<listitem name="{@usb_storage}">
+ 					<icon res="usb"/>
+-					<condition var1="fileexists" var2="/usb_otg"/>
+-					<action function="set">tw_zip_location_tmp=/usb_otg</action>
+-					<action function="set">tw_reload_fm=1</action>
+-					<action function="page">%sp_back%</action>
++					<action function="page">select_usb_path</action>
+ 				</listitem>
+ 			</listbox>
+ 
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+index 13411bb..844694b 100755
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -167,8 +167,13 @@ int TWPartitionManager::Set_Crypto_Type(const char* crypto_type) {
+ 	property_get("ro.crypto.type", type_prop, "error");
+ 	if (strcmp(type_prop, "error") == 0)
+ 		property_set("ro.crypto.type", crypto_type);
+-	// Sleep for a bit so that services can start if needed
+-	sleep(1);
++
++	// Legacy block/FDE paths may still depend on a property-triggered service delay.
++	// FBE/file paths use binder-backed crypto services that are already started and
++	// waited on by their native clients, so a fixed one-second delay is unnecessary.
++	if (strcmp(crypto_type, "file") != 0)
++		sleep(1);
++
+ 	return 0;
+ }
+ 
+@@ -496,12 +501,15 @@ clear:
+ 		}
+ 	}
+ 
++	TWPartition* ven = PartitionManager.Find_Partition_By_Path("/vendor");
++	TWPartition* odm = PartitionManager.Find_Partition_By_Path("/odm");
++
+ #ifdef TW_LOAD_VENDOR_MODULES
++#ifdef TW_LOAD_VENDOR_MODULES_KEEP_ODM
++	if (recovery_mode && odm) odm->Mount(Display_Error);
++#endif
+ 	KernelModuleLoader::Load_Vendor_Modules();
+ #endif
+-
+-	TWPartition* ven = PartitionManager.Find_Partition_By_Path("/vendor");
+-	TWPartition* odm = PartitionManager.Find_Partition_By_Path("/odm");
+ 	if (recovery_mode && !parse_userdata) {
+ 		if (ven) ven->Mount(Display_Error);
+ 		if (odm) odm->Mount(Display_Error);
+@@ -529,7 +537,9 @@ clear:
+ #endif
+ 
+ 	usleep(65536);
++#ifndef TW_LOAD_VENDOR_MODULES_KEEP_ODM
+ 	if (odm) odm->UnMount(Display_Error);
++#endif
+ 	if (recovery_mode)
+ 		Process_Keymaster_Version(ven, false);
+ 	if (ven) ven->UnMount(Display_Error);
+@@ -637,7 +647,14 @@ void TWPartitionManager::Setup_Fstab_Partitions(bool Display_Error) {
+ 		Decrypt_Data();
+ 	#endif
+ 
+-		Update_System_Details();
++		// Before a credential decrypt UI, avoid recursively walking /data just to
++		// calculate backup size. CE storage is still locked, and Post_Decrypt()
++		// performs the full refresh. Unencrypted/default-password flows keep the
++		// native full scan because there may be no later Post_Decrypt() refresh.
++		bool credential_decrypt_pending =
++			DataManager::GetIntValue(TW_IS_ENCRYPTED) != 0 &&
++			DataManager::GetIntValue(TW_CRYPTO_PWTYPE) != 0;
++		Update_System_Details(credential_decrypt_pending);
+ 		if (Get_Super_Status())
+ 			Setup_Super_Partition();
+ 		UnMount_Main_Partitions();
+@@ -2075,7 +2092,7 @@ int TWPartitionManager::Resize_By_Path(string Path, bool Display_Error) {
+ 	return false;
+ }
+ 
+-void TWPartitionManager::Update_System_Details(void) {
++void TWPartitionManager::Update_System_Details(bool Skip_Data_Media_Backup_Size) {
+ 	std::vector<TWPartition*>::iterator iter;
+ 	int data_size = 0;
+   	#ifdef OF_REPORT_HARMLESS_MOUNT_ISSUES
+@@ -2087,7 +2104,9 @@ void TWPartitionManager::Update_System_Details(void) {
+   	if (DataManager::GetIntValue(FOX_RUN_SURVIVAL_BACKUP) != 1)
+ 		gui_msg("update_part_details=Updating partition details...");
+ 	for (iter = Partitions.begin(); iter != Partitions.end(); iter++) {
+-		(*iter)->Update_Size(reporter);
++		bool skip_data_scan = Skip_Data_Media_Backup_Size &&
++			((*iter)->Mount_Point == "/data" || (*iter)->Mount_Point == "/datadata");
++		(*iter)->Update_Size(reporter, skip_data_scan);
+ 		if ((*iter)->Can_Be_Mounted) {
+ 			if ((*iter)->Mount_Point == Get_Android_Root_Path()) {
+ 				int backup_display_size = (int)((*iter)->Backup_Size / 1048576LLU);
+@@ -2916,6 +2935,44 @@ void TWPartitionManager::Get_Partition_List(string ListType,
+ 	    }
+ 	}
+     }
++    else if (ListType == "usb_storage")
++    {
++      char free_space[255];
++      for (iter = Partitions.begin(); iter != Partitions.end(); iter++)
++	{
++	  TWPartition* part_src = *iter;
++	  if (!part_src->Is_Storage || !part_src->Removable || !part_src->Is_Present || !part_src->Can_Be_Mounted)
++	    continue;
++
++	  // Skip a whole-disk parent when its actual partitions are already
++	  // represented separately (for example /auto4-1 and /auto4-2).
++	  if (part_src->Has_SubPartition)
++	    continue;
++
++	  TWPartition* origin = part_src;
++	  if (part_src->Is_SubPartition && !part_src->SubPartition_Of.empty()) {
++	    TWPartition* parent = Find_Partition_By_Path(part_src->SubPartition_Of);
++	    if (parent != NULL)
++	      origin = parent;
++	  }
++
++	  // Dynamic USB-OTG entries originate from the USB/XHCI sysfs-backed
++	  // fstab rows. Keep microSD and other removable media out of this menu.
++	  const string& sysfs = origin->Sysfs_Entry;
++	  if (sysfs.find("usb") == string::npos && sysfs.find("xhci") == string::npos)
++	    continue;
++
++	  struct PartitionList part;
++	  sprintf(free_space, "%llu", part_src->Free / 1024 / 1024);
++	  part.Display_Name = part_src->Storage_Name + " (";
++	  part.Display_Name += free_space;
++	  part.Display_Name += gui_parse_text("{@mbyte}");
++	  part.Display_Name += ")";
++	  part.Mount_Point = part_src->Storage_Path;
++	  part.selected = 0;
++	  Partition_List->push_back(part);
++	}
++    }
+   else if (ListType == "backup")
+     {
+       char backup_size[255];
