@@ -181,6 +181,7 @@ BOOT_PATCHES=(
   bootable-recovery-dash-33-native-usbotg-14.1.patch
   bootable-recovery-dash-34-system-cleanup-14.1.patch
   bootable-recovery-dash-35-release-banner-14.1.patch
+  bootable-recovery-dash-36-multirom-crypto-fstab-14.1.patch
 )
 for p in "${BOOT_PATCHES[@]}"; do
   apply_one bootable/recovery "patches/$p"

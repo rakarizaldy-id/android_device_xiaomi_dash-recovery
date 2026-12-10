@@ -1,0 +1,60 @@
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -155,20 +155,46 @@
+ static bool Dash_Cache_Runtime_Crypto_Fstab() {
+ 	std::vector<std::string> candidates;
++	auto add_candidate = [&candidates](const std::string& path) {
++		if (path.empty())
++			return;
++		for (const auto& existing : candidates) {
++			if (existing == path)
++				return;
++		}
++		candidates.push_back(path);
++	};
++
+ 	std::string discovered;
+ 	if (TWFunc::Find_Fstab(discovered))
+-		candidates.push_back(discovered);
++		add_candidate(discovered);
+ 
+-	std::string platform = android::base::GetProperty("ro.board.platform", "");
+-	if (platform.empty())
+-		platform = android::base::GetProperty("ro.boot.hardware", "");
+-	if (!platform.empty()) {
+-		candidates.push_back("/vendor/etc/fstab." + platform);
+-		candidates.push_back("/odm/etc/fstab." + platform);
+-		candidates.push_back("/system/etc/fstab." + platform);
+-		candidates.push_back("/first_stage_ramdisk/system/etc/fstab." + platform);
+-		candidates.push_back("/first_stage_ramdisk/fstab." + platform);
+-		candidates.push_back("/fstab." + platform);
++	std::vector<std::string> suffixes;
++	auto add_suffix = [&suffixes](const std::string& suffix) {
++		if (suffix.empty())
++			return;
++		for (const auto& existing : suffixes) {
++			if (existing == suffix)
++				return;
++		}
++		suffixes.push_back(suffix);
++	};
++
++	add_suffix(android::base::GetProperty("ro.board.platform", ""));
++	add_suffix(android::base::GetProperty("ro.boot.hardware", ""));
++	add_suffix(android::base::GetProperty("ro.hardware", ""));
++	add_suffix("dash");
++	add_suffix("default");
++	add_suffix("ufs");
++	add_suffix("emmc");
++
++	for (const auto& suffix : suffixes) {
++		add_candidate("/vendor/etc/fstab." + suffix);
++		add_candidate("/odm/etc/fstab." + suffix);
++		add_candidate("/system/etc/fstab." + suffix);
++		add_candidate("/first_stage_ramdisk/system/etc/fstab." + suffix);
++		add_candidate("/first_stage_ramdisk/fstab." + suffix);
++		add_candidate("/fstab." + suffix);
+ 	}
+ 
+ 	for (const auto& candidate : candidates) {
+ 		if (candidate.empty() || !TWFunc::Path_Exists(candidate))
