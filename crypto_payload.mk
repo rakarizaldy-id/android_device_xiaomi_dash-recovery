@@ -1,6 +1,7 @@
 DEVICE_PATH := device/xiaomi/dash
 DASH_CRYPTO_ROOT := $(DEVICE_PATH)/proprietary/crypto
 
+# Crypto HAL & TEE Binaries
 DASH_CRYPTO_HW_BIN := \
     android.hardware.gatekeeper-service.mitee \
     android.hardware.security.keymint@3.0-service.mitee \
@@ -11,6 +12,7 @@ PRODUCT_COPY_FILES += \
     $(DASH_CRYPTO_ROOT)/vendor/bin/tee-supplicant:recovery/root/vendor/bin/tee-supplicant \
     $(foreach f,$(DASH_CRYPTO_HW_BIN),$(DASH_CRYPTO_ROOT)/vendor/bin/hw/$(f):recovery/root/vendor/bin/hw/$(f))
 
+# Vendor Crypto Shared Libraries & Config
 DASH_CRYPTO_LIB64 := \
     android.hardware.secure_element-V1-ndk.so \
     android.hardware.secure_element@1.0.so \
@@ -32,8 +34,7 @@ PRODUCT_COPY_FILES += \
     $(foreach f,$(DASH_CRYPTO_LIB64),$(DASH_CRYPTO_ROOT)/vendor/lib64/$(f):recovery/root/vendor/lib64/$(f)) \
     $(DASH_CRYPTO_ROOT)/vendor/etc/hal_uuid_map_dash.xml:recovery/root/vendor/etc/hal_uuid_map_dash.xml
 
-
-
+# MITEE Trusted Applications
 DASH_CRYPTO_TA := \
     14b0aad8-c011-4a3f-b66aca8d0e66f273.ta \
     2e8fade5-0c7a-46cc-810e6468baee66b9.ta \
